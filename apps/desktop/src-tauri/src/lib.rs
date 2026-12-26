@@ -2042,6 +2042,7 @@ fn merge_restore_state(
         .and_then(Value::as_str)
         .filter(|value| matches!(*value, "en" | "tr"))
     {
+        tray::set_locale(locale);
         object.insert("locale".to_string(), Value::String(locale.to_string()));
     }
     if let Some(theme) = payload
@@ -2242,6 +2243,45 @@ async fn apply_update_and_restart(
     }
 }
 
+#[tauri::command]
+#[specta::specta]
+fn tray_set_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    tray::set_locale(&locale);
+    tray::refresh_sessions(&app);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_refresh(app: AppHandle) -> Result<(), String> {
+    tray::refresh_sessions(&app);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_session_action(app: AppHandle, action: String, session_id: String) -> Result<(), String> {
+    match action.trim() {
+        "open" => tray::open_session_in_desktop(&app, &session_id),
+        "continue_tui" => tray::continue_session_in_tui(&session_id),
+        _ => return Err("unsupported tray session action".to_string()),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn tray_notify_background(
+    app: AppHandle,
+    kind: String,
+    session_id: Option<String>,
+    title: Option<String>,
+) -> Result<bool, String> {
+    let notified = tray::notify_background(&app, &kind, session_id.as_deref(), title.as_deref());
+    tray::refresh_sessions(&app);
+    Ok(notified)
+}
+
 fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
@@ -2272,7 +2312,11 @@ fn specta_builder() -> Builder<tauri::Wry> {
             acknowledge_update_launch,
             window_context,
             open_new_window,
-            apply_update_and_restart
+            apply_update_and_restart,
+            tray_set_locale,
+            tray_refresh,
+            tray_session_action,
+            tray_notify_background,
         ])
         .events(collect_events![PtyOutput])
 }
@@ -2346,6 +2390,12 @@ pub fn run() {
                 restore_window_bounds(&window);
                 watch_window_bounds(&window);
             }
+            let locale = read_restore_state()
+                .get("locale")
+                .and_then(Value::as_str)
+                .unwrap_or("en")
+                .to_string();
+            tray::set_locale(&locale);
             let _ = tray::setup(app.handle());
             Ok(())
         })
