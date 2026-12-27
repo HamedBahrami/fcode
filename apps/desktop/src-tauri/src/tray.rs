@@ -12,7 +12,7 @@
 //! the frontend). There is deliberately no background timer or idle polling.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -261,18 +261,26 @@ fn target_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     })
 }
 
-fn restore_main_window(app: &AppHandle) {
+fn restore_main_window(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = target_window(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        return;
+        window
+            .unminimize()
+            .map_err(|error| format!("cannot restore desktop window: {error}"))?;
+        window
+            .show()
+            .map_err(|error| format!("cannot show desktop window: {error}"))?;
+        window
+            .set_focus()
+            .map_err(|error| format!("cannot focus desktop window: {error}"))?;
+        return Ok(());
     }
-    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("fcode")
         .inner_size(1280.0, 820.0)
         .min_inner_size(960.0, 640.0)
-        .build();
+        .build()
+        .map_err(|error| format!("cannot create desktop window: {error}"))?;
+    Ok(())
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -349,14 +357,24 @@ fn build_tui_args_with_resume(mut base_args: Vec<String>, session_id: Option<&st
 }
 
 fn fetch_daemon_body(path: &str) -> Option<String> {
-    let port = fcode_protocol::profile::http_port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let base = crate::daemon_url();
+    let url = reqwest::Url::parse(&base).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+    let port = url.port_or_known_default()?;
     let timeout = Duration::from_millis(800);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let mut stream = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|addr| TcpStream::connect_timeout(&addr, timeout).ok())?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let request = format!(
-        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut buf = Vec::new();
@@ -422,7 +440,7 @@ fn terminal_args_for(bin: &str, cmdline: &str) -> Vec<String> {
     argv
 }
 
-fn launch_tui_for(session_id: Option<&str>) {
+fn launch_tui_for(session_id: Option<&str>) -> Result<(), String> {
     let (program, base_args) = resolve_tui_command();
     let target = match session_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => Some(id.to_string()),
@@ -437,12 +455,16 @@ fn launch_tui_for(session_id: Option<&str>) {
         let mut wt = std::process::Command::new("wt.exe");
         wt.arg(&program).args(&args);
         if wt.spawn().is_ok() {
-            return;
+            return Ok(());
         }
         let mut cmd = std::process::Command::new(&program);
         cmd.args(&args).creation_flags(CREATE_NEW_CONSOLE);
-        if let Err(error) = cmd.spawn() {
-            eprintln!("fcode-desktop: failed to launch TUI in terminal: {error}");
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                eprintln!("fcode-desktop: failed to launch TUI in terminal: {error}");
+                return Err(format!("failed to launch TUI in terminal: {error}"));
+            }
         }
     }
 
@@ -461,9 +483,13 @@ fn launch_tui_for(session_id: Option<&str>) {
             .args(["-e", &script])
             .spawn()
         {
-            Ok(child) => reap_child(child),
+            Ok(child) => {
+                reap_child(child);
+                Ok(())
+            }
             Err(error) => {
                 eprintln!("fcode-desktop: failed to launch Terminal for TUI: {error}");
+                Err(format!("failed to launch Terminal for TUI: {error}"))
             }
         }
     }
@@ -494,10 +520,17 @@ fn launch_tui_for(session_id: Option<&str>) {
             let argv = terminal_args_for(&bin, &cmdline);
             if let Ok(child) = std::process::Command::new(&bin).args(&argv).spawn() {
                 reap_child(child);
-                return;
+                return Ok(());
             }
         }
         eprintln!("fcode-desktop: no terminal emulator found to launch TUI");
+        Err("no terminal emulator found to launch TUI".to_string())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (&program, &args);
+        Err("launching the TUI is not supported on this platform".to_string())
     }
 }
 
@@ -622,12 +655,17 @@ pub fn refresh_sessions(app: &AppHandle) {
     }
 }
 
-fn popover_position(monitor_origin: (i32, i32), monitor_size: (u32, u32)) -> (i32, i32) {
+fn popover_position(
+    monitor_origin: (i32, i32),
+    monitor_size: (u32, u32),
+    scale: f64,
+) -> (i32, i32) {
     const MARGIN: i32 = 16;
-    let width = POPOVER_WIDTH as i32;
-    let height = POPOVER_HEIGHT as i32;
-    let max_x = (monitor_size.0 as i32).saturating_sub(width + MARGIN).max(0);
-    let max_y = (monitor_size.1 as i32).saturating_sub(height + MARGIN).max(0);
+    let width = (POPOVER_WIDTH * scale).round() as i32;
+    let height = (POPOVER_HEIGHT * scale).round() as i32;
+    let margin = (f64::from(MARGIN) * scale).round() as i32;
+    let max_x = (monitor_size.0 as i32).saturating_sub(width + margin).max(0);
+    let max_y = (monitor_size.1 as i32).saturating_sub(height + margin).max(0);
     (
         monitor_origin.0.saturating_add(max_x),
         monitor_origin.1.saturating_add(max_y),
@@ -638,7 +676,11 @@ fn position_popover_window(window: &tauri::WebviewWindow) {
     if let Ok(Some(monitor)) = window.primary_monitor() {
         let origin = monitor.position();
         let size = monitor.size();
-        let (x, y) = popover_position((origin.x, origin.y), (size.width, size.height));
+        let (x, y) = popover_position(
+            (origin.x, origin.y),
+            (size.width, size.height),
+            monitor.scale_factor(),
+        );
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     }
 }
@@ -678,7 +720,7 @@ fn ensure_popover_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 
 fn toggle_popover(app: &AppHandle) {
     let Some(window) = ensure_popover_window(app) else {
-        restore_main_window(app);
+        let _ = restore_main_window(app);
         return;
     };
     if window.is_visible().unwrap_or(false) {
@@ -694,33 +736,42 @@ fn toggle_popover(app: &AppHandle) {
 
 /// Focus the desktop window on a specific session, or open a new main window
 /// routed to that session when Lightweight Mode destroyed the surface.
-pub fn open_session_in_desktop(app: &AppHandle, session_id: &str) {
+pub fn open_session_in_desktop(app: &AppHandle, session_id: &str) -> Result<(), String> {
     let id = session_id.trim();
     if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
         let _ = popover.hide();
     }
     if id.is_empty() {
-        restore_main_window(app);
-        return;
+        return restore_main_window(app);
     }
     if let Some(window) = target_window(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.emit("tray-open-session", id.to_string());
-        return;
+        window
+            .unminimize()
+            .map_err(|error| format!("cannot restore desktop window: {error}"))?;
+        window
+            .show()
+            .map_err(|error| format!("cannot show desktop window: {error}"))?;
+        window
+            .set_focus()
+            .map_err(|error| format!("cannot focus desktop window: {error}"))?;
+        window
+            .emit_to(window.label(), "tray-open-session", id.to_string())
+            .map_err(|error| format!("cannot deliver session open event: {error}"))?;
+        return Ok(());
     }
     let url = format!("index.html?session={}", encode_query_component(id));
-    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(url.into()))
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App(url.into()))
         .title("fcode")
         .inner_size(1280.0, 820.0)
         .min_inner_size(960.0, 640.0)
-        .build();
+        .build()
+        .map_err(|error| format!("cannot create desktop window: {error}"))?;
+    Ok(())
 }
 
 /// Launch the TUI terminal attached to a specific session.
-pub fn continue_session_in_tui(session_id: &str) {
-    launch_tui_for(Some(session_id));
+pub fn continue_session_in_tui(session_id: &str) -> Result<(), String> {
+    launch_tui_for(Some(session_id))
 }
 
 fn is_main_hidden(app: &AppHandle) -> bool {
@@ -848,7 +899,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .tooltip("fcode")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
-            MENU_OPEN => restore_main_window(app),
+            MENU_OPEN => {
+                let _ = restore_main_window(app);
+            }
             MENU_POPOVER => toggle_popover(app),
             MENU_HIDE => hide_main_window(app),
             MENU_LIGHTWEIGHT => {
@@ -856,16 +909,18 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 LIGHTWEIGHT_MODE.store(next, Ordering::SeqCst);
                 rebuild_menu_from_cache(app);
             }
-            MENU_TUI => launch_tui_for(None),
+            MENU_TUI => {
+                let _ = launch_tui_for(None);
+            }
             MENU_QUIT => {
                 QUIT_REQUESTED.store(true, Ordering::SeqCst);
                 app.exit(0);
             }
             other => {
                 if let Some(id) = other.strip_prefix(SESSION_OPEN_PREFIX) {
-                    open_session_in_desktop(app, id);
+                    let _ = open_session_in_desktop(app, id);
                 } else if let Some(id) = other.strip_prefix(SESSION_TUI_PREFIX) {
-                    continue_session_in_tui(id);
+                    let _ = continue_session_in_tui(id);
                 }
             }
         })
@@ -1151,9 +1206,16 @@ mod tests {
 
     #[test]
     fn popover_position_clamps_inside_small_and_offset_monitors() {
-        assert_eq!(popover_position((0, 0), (1920, 1080)), (1524, 604));
-        assert_eq!(popover_position((1920, 0), (1280, 800)), (2804, 324));
-        assert_eq!(popover_position((0, 0), (320, 240)), (0, 0));
+        assert_eq!(popover_position((0, 0), (1920, 1080), 1.0), (1524, 604));
+        assert_eq!(popover_position((1920, 0), (1280, 800), 1.0), (2804, 324));
+        assert_eq!(popover_position((0, 0), (320, 240), 1.0), (0, 0));
+    }
+
+    #[test]
+    fn popover_position_scales_to_physical_pixels() {
+        assert_eq!(popover_position((0, 0), (1920, 1080), 1.25), (1425, 485));
+        assert_eq!(popover_position((0, 0), (1920, 1080), 1.5), (1326, 366));
+        assert_eq!(popover_position((1920, 0), (1280, 800), 2.0), (2408, 0));
     }
 
     #[test]

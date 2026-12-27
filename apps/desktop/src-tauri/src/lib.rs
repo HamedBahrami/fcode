@@ -42,7 +42,7 @@ fn windows_powershell_exe() -> PathBuf {
 
 /// Only the loopback daemon is ever contacted; the URL follows the active
 /// profile, and `FCODE_DAEMON_URL` is accepted only when it targets loopback.
-fn daemon_url() -> String {
+pub(crate) fn daemon_url() -> String {
     let fallback = format!("http://127.0.0.1:{}", fcode_protocol::profile::http_port());
     let Ok(raw) = std::env::var("FCODE_DAEMON_URL") else {
         return fallback;
@@ -2264,9 +2264,8 @@ fn tray_session_action(app: AppHandle, action: String, session_id: String) -> Re
     match action.trim() {
         "open" => tray::open_session_in_desktop(&app, &session_id),
         "continue_tui" => tray::continue_session_in_tui(&session_id),
-        _ => return Err("unsupported tray session action".to_string()),
+        _ => Err("unsupported tray session action".to_string()),
     }
-    Ok(())
 }
 
 #[tauri::command]
