@@ -79,6 +79,11 @@ pub enum ToolsError {
     /// The managed worktree exists but its state cannot be read.
     #[error("worktree `{0}` is unreadable; pass force to remove it after checking its contents")]
     WorktreeUnreadable(String),
+    /// A detached worktree `HEAD` is contained in no branch or tag and needs explicit force.
+    #[error(
+        "worktree `{0}` has a detached HEAD at {1} contained in no branch or tag; its commits would become unreachable, save them on a branch first or pass force to remove it anyway"
+    )]
+    WorktreeDetachedUnreachable(String, String),
     /// A worktree patch needs explicit human approval before it may be applied.
     #[error("worktree `{0}` patch requires explicit human approval after diff review")]
     WorktreeApprovalRequired(String),

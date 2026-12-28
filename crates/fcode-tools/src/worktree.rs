@@ -676,6 +676,10 @@ impl WorktreeManager {
     /// deletion; `force` opts into `git branch -D` and `worktree remove
     /// --force`.
     ///
+    /// A detached `HEAD` that is contained in no branch or tag is reachable
+    /// only through this worktree, so removing it without `force` is refused:
+    /// garbage collection would drop those commits.
+    ///
     /// # Errors
     ///
     /// Returns [`ToolsError::WorktreeNotFound`] for unmanaged entries and
@@ -695,6 +699,15 @@ impl WorktreeManager {
                 ));
             }
             _ => {}
+        }
+        if inspection.state == WorktreeState::Detached
+            && !force
+            && let Some(head) = self.unreachable_detached_head(&worktree)?
+        {
+            return Err(ToolsError::WorktreeDetachedUnreachable(
+                name.to_string(),
+                head,
+            ));
         }
         let branch = if worktree.branch.is_empty() {
             format!("fcode/{name}")
@@ -750,6 +763,41 @@ impl WorktreeManager {
             }
         }
         Ok(())
+    }
+
+    /// Detached `HEAD` commit id when it is contained in no branch or tag.
+    ///
+    /// Such a commit is reachable only through this worktree's `HEAD`, so
+    /// removing the worktree would let garbage collection drop it. A `HEAD`
+    /// git cannot evaluate is treated as unreachable as well: the safe
+    /// direction is always to require `force`.
+    fn unreachable_detached_head(&self, worktree: &Worktree) -> Result<Option<String>, ToolsError> {
+        let Ok(head) = git_output(
+            &worktree.path,
+            &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+        ) else {
+            return Ok(Some("unresolvable HEAD".to_string()));
+        };
+        let head = head.trim().to_string();
+        if head.is_empty() {
+            return Ok(Some("unresolvable HEAD".to_string()));
+        }
+        let output = git_command(&worktree.path)
+            .args([
+                "for-each-ref",
+                &format!("--contains={head}"),
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/tags",
+            ])
+            .output()?;
+        if !output.status.success() {
+            return Ok(Some(head));
+        }
+        let contained = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| !line.trim().is_empty());
+        Ok(if contained { None } else { Some(head) })
     }
 
     /// Current commit id of a local branch, for rollback safety checks.
@@ -1231,6 +1279,51 @@ mod tests {
     }
 
     #[test]
+    fn remove_requires_force_for_detached_head_on_no_branch_or_tag() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+
+        // Detached at a commit a branch still contains: safe without force.
+        let saved = manager.create("saved-lane", "HEAD").expect("create");
+        git(&saved.path, &["checkout", "-q", "--detach", "HEAD"]);
+        manager
+            .remove("saved-lane", false)
+            .expect("reachable detached head removes without force");
+
+        let stray = manager.create("stray-lane", "HEAD").expect("create");
+        git(&stray.path, &["checkout", "-q", "--detach", "HEAD"]);
+        std::fs::write(stray.path.join("work.txt"), "stray work\n").expect("write");
+        git(&stray.path, &["add", "work.txt"]);
+        git(
+            &stray.path,
+            &["commit", "-q", "-m", "commit on detached head"],
+        );
+        let head = git(&stray.path, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let error = manager
+            .remove("stray-lane", false)
+            .expect_err("unreachable detached head needs force");
+        match &error {
+            ToolsError::WorktreeDetachedUnreachable(name, at) => {
+                assert_eq!(name, "stray-lane");
+                assert_eq!(at, &head);
+            }
+            other => panic!("expected WorktreeDetachedUnreachable, got {other:?}"),
+        }
+        assert!(
+            error.to_string().contains("force"),
+            "message must name the force escape hatch: {error}"
+        );
+        assert!(
+            stray.path.exists(),
+            "refused removal must keep the unreachable work"
+        );
+
+        manager.remove("stray-lane", true).expect("forced remove");
+        assert!(!stray.path.exists());
+    }
+
+    #[test]
     fn open_from_linked_worktree_resolves_main_repository_root() {
         let dir = repo();
         let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
@@ -1448,7 +1541,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // Linux only: APFS on macOS rejects file names that are not valid UTF-8
+    // (`Illegal byte sequence`), so this case cannot exist there.
+    #[cfg(target_os = "linux")]
     #[test]
     fn apply_preserves_non_utf8_untracked_path() {
         use std::os::unix::ffi::OsStringExt;

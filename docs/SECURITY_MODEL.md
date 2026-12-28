@@ -221,7 +221,8 @@ requests, so a restart cannot silently execute a privileged call.
 - Listing reports each entry with a state (`ready`, `detached`, `stale`, or
   `unreadable`) and never fails because one managed worktree is detached,
   missing, pruned, or unreadable; removal uses safe branch deletion unless
-  `force` is passed, and unreadable/dirty worktrees need `force`.
+  `force` is passed, and unreadable, dirty, or detached worktrees whose `HEAD`
+  is contained in no branch or tag need `force`.
 
 ---
 

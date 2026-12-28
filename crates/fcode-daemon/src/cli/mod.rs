@@ -88,7 +88,7 @@ WORKTREE OPTIONS:
     --output, -o <PATH>   Write exact patch bytes to a file (patch)
     --digest <SHA256>     Require the reviewed patch digest before applying (apply)
     --yes, --approve      Confirm applying a reviewed patch (apply)
-    --force               Remove a dirty or unreadable worktree or unmerged branch (remove)
+    --force               Remove a dirty, unreadable or unreachable-detached worktree or unmerged branch (remove)
     --json                Machine-readable JSON output
 ";
 
@@ -338,6 +338,36 @@ fn strip_cwd_args(args: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Whether `path` names an absolute location on a daemon host.
+///
+/// An explicit `--daemon` may run on a different OS than the client (a Windows
+/// client against a Linux daemon and vice versa), and the client cannot
+/// resolve daemon-side paths. The client's own [`Path::is_absolute()`] is
+/// therefore not enough: accept POSIX-rooted paths, Windows drive paths and
+/// UNC paths in addition to native absolute paths.
+fn remote_cwd_is_absolute(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    // POSIX root, e.g. `/srv/repo` (client may be Windows).
+    if bytes.first() == Some(&b'/') {
+        return true;
+    }
+    // Windows drive path, e.g. `C:\srv\repo` or `C:/srv/repo` (client may be
+    // POSIX). A drive-relative path such as `C:srv` stays rejected.
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        return true;
+    }
+    // UNC path, e.g. `\\daemon\srv\repo` (client may be POSIX).
+    text.starts_with(r"\\")
+}
+
 /// Resolve the workspace sent to the daemon for a TUI worktree request.
 ///
 /// A local daemon shares the caller's filesystem, so canonicalizing relative
@@ -348,7 +378,7 @@ fn resolve_tui_worktree_cwd(args: &[String], explicit_daemon: bool) -> Result<Pa
     let selected = extract_cwd_arg(args);
     if explicit_daemon {
         match selected {
-            Some(path) if path.is_absolute() => Ok(path),
+            Some(path) if remote_cwd_is_absolute(&path) => Ok(path),
             _ => Err(
                 "--worktree with an explicit --daemon requires an absolute --cwd on the daemon host"
                     .to_string(),
@@ -829,6 +859,23 @@ mod tests {
         );
         assert!(parse_attach_args(vec![]).is_err());
         assert!(parse_attach_args(vec!["a".to_string(), "b".to_string()]).is_err());
+    }
+
+    #[test]
+    fn remote_cwd_accepts_absolute_paths_of_either_os_convention() {
+        // The daemon host may be POSIX while the client is Windows and the
+        // other way round, so paths absolute under either convention pass.
+        assert!(remote_cwd_is_absolute(Path::new("/srv/repo")));
+        assert!(remote_cwd_is_absolute(Path::new("C:\\srv\\repo")));
+        assert!(remote_cwd_is_absolute(Path::new("C:/srv/repo")));
+        assert!(remote_cwd_is_absolute(Path::new(r"\\daemon\srv\repo")));
+        assert!(remote_cwd_is_absolute(
+            &std::env::current_dir().expect("cwd")
+        ));
+        // Relative and drive-relative paths stay rejected.
+        assert!(!remote_cwd_is_absolute(Path::new("srv/repo")));
+        assert!(!remote_cwd_is_absolute(Path::new("C:srv")));
+        assert!(!remote_cwd_is_absolute(Path::new(".")));
     }
 
     #[test]

@@ -144,6 +144,9 @@ pub fn tools_error(error: &ToolsError) -> (StatusCode, Json<ApiError>) {
         ToolsError::WorktreeConflict(_) => (StatusCode::CONFLICT, "worktree_conflict"),
         ToolsError::WorktreeDirty(_, _) => (StatusCode::CONFLICT, "worktree_dirty"),
         ToolsError::WorktreeUnreadable(_) => (StatusCode::CONFLICT, "worktree_unreadable"),
+        ToolsError::WorktreeDetachedUnreachable(_, _) => {
+            (StatusCode::CONFLICT, "worktree_detached_unreachable")
+        }
         ToolsError::WorktreeApprovalRequired(_) => {
             (StatusCode::BAD_REQUEST, "worktree_approval_required")
         }

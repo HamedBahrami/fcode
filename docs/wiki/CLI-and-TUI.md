@@ -63,7 +63,7 @@ WORKTREE OPTIONS:
     --output, -o <PATH>   Write exact patch bytes to a file (patch)
     --digest <SHA256>     Require the reviewed patch digest before applying (apply)
     --yes, --approve      Confirm applying a reviewed patch (apply)
-    --force               Remove a dirty or unreadable worktree or unmerged branch (remove)
+    --force               Remove a dirty, unreadable or unreachable-detached worktree or unmerged branch (remove)
     --json                Machine-readable JSON output
 ```
 
@@ -146,7 +146,9 @@ fcode worktree remove <name> [--force] [--cwd PATH]
 - `list` keeps detached, stale (missing path or pruned branch), and unreadable
   managed worktrees visible with a `state` of `ready`, `detached`, `stale`, or
   `unreadable`; one bad entry never fails the list. Stale entries can be
-  removed without force; unreadable or dirty entries require `--force`.
+  removed without force; unreadable, dirty, or detached entries whose `HEAD`
+  is contained in no branch or tag require `--force` (their commits would
+  otherwise become unreachable).
 - `diff` reports `changed_files`, skipped untracked non-file entries
   (`skipped_untracked`), display text `patch`, exact bytes `patch_base64`, and
   `patch_digest`, the SHA-256 of the exact bytes. Without a merge base between
