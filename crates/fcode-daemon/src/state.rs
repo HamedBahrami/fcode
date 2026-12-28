@@ -126,7 +126,12 @@ impl DaemonState {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "failed to restore worktree session constraints");
+                // Fail closed: if the persisted sessions cannot be enumerated,
+                // no worktree session can be recognised, so pin every session to
+                // the local environment rather than risk routing a worktree
+                // session onto a remote host after an environment switch.
+                environments.restrict_local_all();
+                tracing::error!(%error, "failed to restore worktree session constraints; pinning all sessions to the local environment");
             }
         }
     }

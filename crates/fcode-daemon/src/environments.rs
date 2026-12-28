@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::Router;
@@ -388,9 +389,19 @@ pub fn discover_all_environments() -> Vec<DiscoveredEnvironment> {
 
 /// Whether a session cwd names an fcode-managed worktree path, either
 /// lexically under `.fcode-worktrees` or through the linked-worktree gitfile
-/// after canonicalization resolved a symlinked worktree root.
+/// after canonicalization resolved a symlinked worktree root. A path that is
+/// nested below a managed worktree (for example `.fcode-worktrees/lane/src`) is
+/// recognized through its containing worktree root.
 #[must_use]
 pub fn is_managed_worktree_path(path: &Path) -> bool {
+    path.ancestors().any(is_managed_worktree_root)
+}
+
+/// Whether `path` is itself an fcode-managed worktree root (one directory under
+/// `.fcode-worktrees`, or a linked-worktree gitfile that names its own
+/// directory under a `.git/worktrees` directory).
+#[must_use]
+fn is_managed_worktree_root(path: &Path) -> bool {
     let lexical = path
         .parent()
         .and_then(|parent| parent.file_name())
@@ -465,6 +476,9 @@ pub struct EnvironmentRegistry {
     active: RwLock<String>,
     sessions: Mutex<BTreeMap<SessionId, String>>,
     local_only: Mutex<BTreeSet<SessionId>>,
+    /// Fail-closed latch: set when worktree constraints could not be restored at
+    /// startup, so every session is treated as local-only until a clean restore.
+    local_only_all: AtomicBool,
 }
 
 impl Default for EnvironmentRegistry {
@@ -481,6 +495,7 @@ impl EnvironmentRegistry {
             active: RwLock::new(DEFAULT_ENVIRONMENT_ID.to_string()),
             sessions: Mutex::new(BTreeMap::new()),
             local_only: Mutex::new(BTreeSet::new()),
+            local_only_all: AtomicBool::new(false),
         }
     }
 
@@ -515,9 +530,19 @@ impl EnvironmentRegistry {
             .insert(session, DEFAULT_ENVIRONMENT_ID.to_string());
     }
 
+    /// Mark the registry degraded: every session is treated as local-only. Used
+    /// when worktree constraints could not be restored, so a worktree session is
+    /// never routed to a remote environment because it was not recognised.
+    pub fn restrict_local_all(&self) {
+        self.local_only_all.store(true, Ordering::SeqCst);
+    }
+
     /// Whether one session is constrained to the local environment.
     #[must_use]
     pub fn is_local_only(&self, session: SessionId) -> bool {
+        if self.local_only_all.load(Ordering::SeqCst) {
+            return true;
+        }
         self.local_only
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1555,6 +1580,38 @@ mod tests {
         registry.set_active("ssh:other");
         assert_eq!(registry.for_session(session), "local");
         assert!(registry.is_local_only(session));
+    }
+
+    #[test]
+    fn managed_worktree_detection_recognizes_subdirectories() {
+        assert!(is_managed_worktree_path(Path::new(
+            "/repo/.fcode-worktrees/lane"
+        )));
+        assert!(is_managed_worktree_path(Path::new(
+            "/repo/.fcode-worktrees/lane/src"
+        )));
+        assert!(is_managed_worktree_path(Path::new(
+            "/repo/.fcode-worktrees/lane/src/deep/dir"
+        )));
+        assert!(session_cwd_is_managed_worktree(
+            "/repo/.fcode-worktrees/lane/src"
+        ));
+        assert!(!is_managed_worktree_path(Path::new("/home/user/proj/src")));
+        assert!(!is_managed_worktree_path(Path::new("/repo/other/lane/src")));
+    }
+
+    #[test]
+    fn degraded_registry_pins_every_session_local() {
+        let registry = EnvironmentRegistry::new();
+        let session = SessionId::new();
+        registry.set_active("ssh:dev");
+        assert_eq!(registry.for_session(session), "ssh:dev");
+        registry.restrict_local_all();
+        assert!(registry.is_local_only(session));
+        assert_eq!(registry.for_session(session), "local");
+        registry.bind_session(session, "ssh:dev");
+        assert_eq!(registry.for_session(session), "local");
+        assert_eq!(registry.for_session(SessionId::new()), "local");
     }
 
     #[test]
