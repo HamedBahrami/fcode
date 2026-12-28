@@ -14,9 +14,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+// Used only by the non-Windows crash-recovery test below.
+#[cfg(not(windows))]
 use fcode_memory::MemoryStore;
+#[cfg(not(windows))]
 use fcode_protocol::SessionId;
 use serde_json::{Value, json};
+// Used only by the non-Windows crash-recovery test below.
+#[cfg(not(windows))]
 use std::str::FromStr;
 
 type Capture = Arc<Mutex<Vec<Value>>>;
@@ -168,6 +173,8 @@ struct DaemonProcess {
     child: Child,
     base: String,
     data_dir: PathBuf,
+    // Read only by `restart`, which the crash-recovery test (non-Windows) uses.
+    #[cfg(not(windows))]
     config_dir: PathBuf,
 }
 
@@ -191,25 +198,31 @@ impl DaemonProcess {
             child,
             base,
             data_dir,
+            #[cfg(not(windows))]
             config_dir,
         }
     }
 
+    #[cfg(not(windows))]
     fn restart(&mut self) {
         let port = free_port();
         self.base = format!("http://127.0.0.1:{port}");
         self.child = spawn_daemon_process(&self.data_dir, &self.config_dir, port);
     }
 
+    // Used only by the crash-recovery test (non-Windows).
+    #[cfg(not(windows))]
     fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 
+    #[cfg(not(windows))]
     fn db_path(&self) -> PathBuf {
         self.data_dir.join("fcode.sqlite3")
     }
 
+    #[cfg(not(windows))]
     fn lock_dir(&self) -> PathBuf {
         self.data_dir.join("workspace-locks")
     }
@@ -299,10 +312,13 @@ fn spawn_daemon_process(data_dir: &Path, config_dir: &Path, port: u16) -> Child 
         .expect("spawn daemon")
 }
 
+// Used only by the crash-recovery test (non-Windows).
+#[cfg(not(windows))]
 fn sqlite_wal_path(db: &Path) -> PathBuf {
     PathBuf::from(format!("{}-wal", db.display()))
 }
 
+#[cfg(not(windows))]
 fn assert_journal_integrity(db: &Path, expected: &[SessionId]) {
     let store = MemoryStore::open(db).expect("recover SQLite store");
     assert_eq!(
@@ -345,6 +361,12 @@ fn assert_journal_integrity(db: &Path, expected: &[SessionId]) {
     store.checkpoint().expect("checkpoint recovered WAL");
 }
 
+// Windows-excluded: this test holds a git commit open with a git hook, and
+// fcode's Windows AppContainer sandbox grants execute to the requested
+// program (git.exe) only, so no hook interpreter can start inside an agent
+// command there; the scenario cannot exist on Windows. SIGKILL/WAL recovery
+// itself remains covered on Windows by the v106 sigkill test.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_wal() {
     let root = tempfile::tempdir().expect("tempdir");
