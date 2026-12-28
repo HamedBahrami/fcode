@@ -76,6 +76,21 @@ fn check_reviewed_digest(
     Ok(())
 }
 
+/// `--yes` must approve exactly the patch the reviewer saw. Without
+/// `--digest` the CLI would fetch whatever patch is current at apply time and
+/// approve that, so a patch produced after the review would be applied under
+/// the user's approval. The check runs before the daemon is contacted, with
+/// identical behavior in text and JSON modes.
+fn check_approval_digest(yes: bool, digest: Option<&str>) -> Result<(), String> {
+    if yes && digest.is_none() {
+        return Err(
+            "--yes must name the reviewed patch: pass --digest <patch digest> reported by `fcode worktree diff`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn patch_output_bytes(diff: &Value) -> Result<Vec<u8>, String> {
     if let Some(encoded) = diff.get("patch_base64").and_then(Value::as_str) {
         use base64::Engine as _;
@@ -321,6 +336,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             if parsed.positionals.len() > 1 {
                 return Err("worktree apply accepts one name".to_string());
             }
+            check_approval_digest(parsed.yes, parsed.digest.as_deref())?;
             let api = ensure_daemon().await?;
             let cwd_text = cwd.to_string_lossy().to_string();
             let response = api
@@ -340,7 +356,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
                     print_diff(&response["diff"]);
                 }
                 return Err(format!(
-                    "refusing to apply worktree `{name}` without explicit human approval; review the diff and pass --yes"
+                    "refusing to apply worktree `{name}` without explicit human approval; review the diff and pass --digest <patch digest> --yes"
                 ));
             }
             if !parsed.json && parsed.digest.is_none() {
@@ -470,6 +486,25 @@ mod tests {
         assert!(error.contains("changed since review"), "{error}");
         assert!(error.contains("sha256:old"), "{error}");
         assert!(error.contains("sha256:new"), "{error}");
+    }
+
+    #[test]
+    fn apply_yes_without_reviewed_digest_is_rejected_in_text_and_json_modes() {
+        for args in [
+            vec!["lane".to_string(), "--yes".to_string()],
+            vec![
+                "lane".to_string(),
+                "--yes".to_string(),
+                "--json".to_string(),
+            ],
+        ] {
+            let parsed = parse_args(args).expect("parse");
+            let error = check_approval_digest(parsed.yes, parsed.digest.as_deref())
+                .expect_err("--yes without --digest must be refused before the apply request");
+            assert!(error.contains("--digest"), "{error}");
+        }
+        check_approval_digest(false, None).expect("review flow without --yes");
+        check_approval_digest(true, Some("sha256:reviewed")).expect("bound approval");
     }
 
     #[test]

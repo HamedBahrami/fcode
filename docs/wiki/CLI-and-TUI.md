@@ -61,8 +61,8 @@ WORKTREE OPTIONS:
     --cwd <PATH>          Workspace (default: current directory)
     --base <REV>          Base revision for create (default: HEAD, e.g. HEAD~1 or HEAD^)
     --output, -o <PATH>   Write exact patch bytes to a file (patch)
-    --digest <SHA256>     Require the reviewed patch digest before applying (apply)
-    --yes, --approve      Confirm applying a reviewed patch (apply)
+    --digest <SHA256>     Require the reviewed patch digest before applying (apply, required with --yes)
+    --yes, --approve      Confirm applying the reviewed patch named by --digest (apply)
     --force               Remove a dirty, unreadable or unreachable-detached worktree or unmerged branch (remove)
     --json                Machine-readable JSON output
 ```
@@ -158,7 +158,9 @@ fcode worktree remove <name> [--force] [--cwd PATH]
   Rename detection is off, so every new path carries its own `new file mode`
   header and no symlink or submodule can enter the patch as a rename.
 - `patch` writes the exact decoded patch bytes to stdout, or to `--output FILE`.
-- `apply` requires explicit approval and the reviewed digest, recomputes the
+- `apply` requires explicit approval and the reviewed digest: the CLI refuses
+  `--yes` without `--digest <patch digest>` before contacting the daemon, so
+  approval is always bound to the exact reviewed patch. It recomputes the
   diff, refuses patches changed since review, refuses conflict patches without
   partial application, and refuses patches that create symlinks (`120000`) or
   submodules (`160000`). It applies with `--whitespace=nowarn` so

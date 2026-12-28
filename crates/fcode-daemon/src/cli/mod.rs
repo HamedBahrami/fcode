@@ -86,8 +86,8 @@ WORKTREE OPTIONS:
     --cwd <PATH>          Workspace (default: current directory)
     --base <REV>          Base revision for create (default: HEAD, e.g. HEAD~1 or HEAD^)
     --output, -o <PATH>   Write exact patch bytes to a file (patch)
-    --digest <SHA256>     Require the reviewed patch digest before applying (apply)
-    --yes, --approve      Confirm applying a reviewed patch (apply)
+    --digest <SHA256>     Require the reviewed patch digest before applying (apply, required with --yes)
+    --yes, --approve      Confirm applying the reviewed patch named by --digest (apply)
     --force               Remove a dirty, unreadable or unreachable-detached worktree or unmerged branch (remove)
     --json                Machine-readable JSON output
 ";
