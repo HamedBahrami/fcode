@@ -167,6 +167,13 @@ pub struct WorktreeApplication {
     pub changed_files: Vec<String>,
 }
 
+/// OS sandbox scope for one managed git invocation.
+#[derive(Debug, Clone)]
+struct GitSandbox {
+    workspace: PathBuf,
+    extra_writable: Vec<PathBuf>,
+}
+
 /// Worktree lifecycle manager.
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
@@ -175,6 +182,13 @@ pub struct WorktreeManager {
 }
 
 impl WorktreeManager {
+    fn sandbox(&self) -> GitSandbox {
+        GitSandbox {
+            workspace: self.root.clone(),
+            extra_writable: vec![self.base_dir.clone()],
+        }
+    }
+
     /// Discover the repository containing `path`.
     ///
     /// # Errors
@@ -234,7 +248,7 @@ impl WorktreeManager {
             )));
         }
         std::fs::create_dir_all(&self.base_dir)?;
-        let output = git_command(&self.root)
+        let output = git_command(&self.root, &self.sandbox())?
             .args(["worktree", "add", "-b", &branch])
             .arg(&path)
             .arg(base)
@@ -259,7 +273,7 @@ impl WorktreeManager {
     ///
     /// Returns [`ToolsError::Git`] when git fails.
     pub fn list(&self) -> Result<Vec<Worktree>, ToolsError> {
-        let output = git_command(&self.root)
+        let output = git_command(&self.root, &self.sandbox())?
             .args(["worktree", "list", "--porcelain"])
             .output()?;
         if !output.status.success() {
@@ -309,6 +323,7 @@ impl WorktreeManager {
         // Keep it visible as a stale managed entry so it can still be removed.
         let branches = git_output(
             &self.root,
+            &self.sandbox(),
             &[
                 OsStr::new("for-each-ref"),
                 OsStr::new("--format=%(refname:short)"),
@@ -375,45 +390,64 @@ impl WorktreeManager {
             WorktreeState::Ready | WorktreeState::Detached => {}
         }
         let base = self.base_commit(&worktree)?;
-        let mut stat_args = vec![OsString::from("diff"), OsString::from("--stat")];
-        stat_args.extend(DIFF_SAFETY.iter().map(OsString::from));
-        stat_args.extend([OsString::from(&base), OsString::from("--")]);
-        let mut stat = git_output(&worktree.path, &os_refs(&stat_args))?;
-        let mut patch_args = vec![OsString::from("diff"), OsString::from("--binary")];
-        patch_args.extend(DIFF_SAFETY.iter().map(OsString::from));
-        patch_args.extend([OsString::from(&base), OsString::from("--")]);
-        let mut patch_bytes = git_bytes_output(&worktree.path, &os_refs(&patch_args))?.stdout;
-        let untracked_raw = git_bytes_output(
-            &worktree.path,
-            &[
-                OsStr::new("ls-files"),
-                OsStr::new("-z"),
-                OsStr::new("--others"),
-                OsStr::new("--exclude-standard"),
-            ],
-        )?;
+        let sandbox = self.sandbox();
+        let untracked_args = [
+            OsStr::new("ls-files"),
+            OsStr::new("-z"),
+            OsStr::new("--others"),
+            OsStr::new("--exclude-standard"),
+        ];
+        let untracked_raw = git_bytes_output(&worktree.path, &sandbox, &untracked_args)?;
         let untracked: Vec<OsString> = untracked_raw
             .stdout
             .split(|byte| *byte == 0)
             .filter(|bytes| !bytes.is_empty())
             .map(os_string_from_bytes)
             .collect();
-        let mut changed_files = {
-            let mut args = vec![
-                OsString::from("diff"),
-                OsString::from("--name-only"),
-                OsString::from("-z"),
-            ];
-            args.extend(DIFF_SAFETY.iter().map(OsString::from));
-            args.extend([OsString::from(&base), OsString::from("--")]);
-            let output = git_bytes_output(&worktree.path, &os_refs(&args))?;
-            output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|bytes| !bytes.is_empty())
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                .collect::<Vec<_>>()
-        };
+        let mut changed_args = vec![
+            OsString::from("diff"),
+            OsString::from("--name-only"),
+            OsString::from("-z"),
+        ];
+        changed_args.extend(DIFF_SAFETY.iter().map(OsString::from));
+        changed_args.extend([
+            OsString::from("--ignore-submodules=all"),
+            OsString::from(&base),
+            OsString::from("--"),
+        ]);
+        let changed_raw = git_bytes_output(&worktree.path, &sandbox, &os_refs(&changed_args))?;
+        let changed_paths: Vec<OsString> = changed_raw
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|bytes| !bytes.is_empty())
+            .map(os_string_from_bytes)
+            .collect();
+        let mut attribute_paths: Vec<&OsStr> =
+            changed_paths.iter().map(OsString::as_os_str).collect();
+        attribute_paths.extend(untracked.iter().map(OsString::as_os_str));
+        reject_filtered_paths(&worktree.path, &sandbox, &attribute_paths, name)?;
+        let mut changed_files: Vec<String> = changed_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+
+        let mut stat_args = vec![OsString::from("diff"), OsString::from("--stat")];
+        stat_args.extend(DIFF_SAFETY.iter().map(OsString::from));
+        stat_args.extend([
+            OsString::from("--ignore-submodules=all"),
+            OsString::from(&base),
+            OsString::from("--"),
+        ]);
+        let mut stat = git_output(&worktree.path, &sandbox, &os_refs(&stat_args))?;
+        let mut patch_args = vec![OsString::from("diff"), OsString::from("--binary")];
+        patch_args.extend(DIFF_SAFETY.iter().map(OsString::from));
+        patch_args.extend([
+            OsString::from("--ignore-submodules=all"),
+            OsString::from(&base),
+            OsString::from("--"),
+        ]);
+        let mut patch_bytes =
+            git_bytes_output(&worktree.path, &sandbox, &os_refs(&patch_args))?.stdout;
         let mut skipped_untracked = Vec::new();
         for file in &untracked {
             let path = worktree.path.join(file);
@@ -435,7 +469,8 @@ impl WorktreeManager {
             ];
             file_stat_args.extend(DIFF_SAFETY.iter().map(OsString::from));
             file_stat_args.extend([OsString::from("--"), OsString::from(NULL_DEV), file.clone()]);
-            let file_stat = git_no_index_diff_output(&worktree.path, &os_refs(&file_stat_args))?;
+            let file_stat =
+                git_no_index_diff_output(&worktree.path, &sandbox, &os_refs(&file_stat_args))?;
             if !file_stat.is_empty() {
                 stat.push_str(&file_stat);
                 if !stat.ends_with('\n') {
@@ -449,8 +484,11 @@ impl WorktreeManager {
             ];
             file_patch_args.extend(DIFF_SAFETY.iter().map(OsString::from));
             file_patch_args.extend([OsString::from("--"), OsString::from(NULL_DEV), file.clone()]);
-            let file_patch =
-                git_no_index_diff_bytes_output(&worktree.path, &os_refs(&file_patch_args))?;
+            let file_patch = git_no_index_diff_bytes_output(
+                &worktree.path,
+                &sandbox,
+                &os_refs(&file_patch_args),
+            )?;
             if !file_patch.is_empty() {
                 if !patch_bytes.is_empty() && !patch_bytes.ends_with(b"\n") {
                     patch_bytes.push(b'\n');
@@ -519,8 +557,9 @@ impl WorktreeManager {
             )));
         }
         reject_unsafe_patch_entries(&diff.patch_bytes, name)?;
-        git_apply(&self.root, &diff.patch_bytes, true)?;
-        git_apply(&self.root, &diff.patch_bytes, false)?;
+        let sandbox = self.sandbox();
+        git_apply_sandboxed(&self.root, &sandbox, &diff.patch_bytes, true)?;
+        git_apply_sandboxed(&self.root, &sandbox, &diff.patch_bytes, false)?;
         Ok(WorktreeApplication {
             name: diff.name,
             path: diff.path,
@@ -562,10 +601,12 @@ impl WorktreeManager {
         }
         let status = match git_output(
             &worktree.path,
+            &self.sandbox(),
             &[
                 OsStr::new("status"),
                 OsStr::new("--porcelain=v1"),
                 OsStr::new("--untracked-files=all"),
+                OsStr::new("--ignore-submodules=all"),
             ],
         ) {
             Ok(status) => status,
@@ -601,6 +642,7 @@ impl WorktreeManager {
         }
         let head = git_output(
             &worktree.path,
+            &self.sandbox(),
             &[
                 OsStr::new("rev-parse"),
                 OsStr::new("--short"),
@@ -645,16 +687,21 @@ impl WorktreeManager {
     }
 
     fn base_commit(&self, worktree: &Worktree) -> Result<String, ToolsError> {
-        let root_head = git_output(&self.root, &[OsStr::new("rev-parse"), OsStr::new("HEAD")])?
-            .trim()
-            .to_string();
-        let worktree_head = git_output(
-            &worktree.path,
+        let root_head = git_output(
+            &self.root,
+            &self.sandbox(),
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
         )?
         .trim()
         .to_string();
-        let output = git_command(&self.root)
+        let worktree_head = git_output(
+            &worktree.path,
+            &self.sandbox(),
+            &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+        )?
+        .trim()
+        .to_string();
+        let output = git_command(&self.root, &self.sandbox())?
             .args(["merge-base", &root_head, &worktree_head])
             .output()?;
         if output.status.success() {
@@ -722,7 +769,7 @@ impl WorktreeManager {
         } else {
             worktree.branch.clone()
         };
-        let mut command = git_command(&self.root);
+        let mut command = git_command(&self.root, &self.sandbox())?;
         command.args(["worktree", "remove"]);
         if force || inspection.state == WorktreeState::Stale {
             command.arg("--force");
@@ -734,7 +781,7 @@ impl WorktreeManager {
                 WorktreeState::Stale => {
                     // The worktree entry may already have been pruned while the
                     // branch survived; prune removes any remaining stale entry.
-                    let prune = git_command(&self.root)
+                    let prune = git_command(&self.root, &self.sandbox())?
                         .args(["worktree", "prune"])
                         .output()?;
                     if !prune.status.success() {
@@ -746,7 +793,7 @@ impl WorktreeManager {
                 }
                 WorktreeState::Unreadable if force => {
                     remove_path_force(&worktree.path)?;
-                    let prune = git_command(&self.root)
+                    let prune = git_command(&self.root, &self.sandbox())?
                         .args(["worktree", "prune"])
                         .output()?;
                     if !prune.status.success() {
@@ -760,7 +807,7 @@ impl WorktreeManager {
             }
         }
         if self.branch_exists(&branch)? {
-            let output = git_command(&self.root)
+            let output = git_command(&self.root, &self.sandbox())?
                 .args(["branch", if force { "-D" } else { "-d" }, &branch])
                 .output()?;
             if !output.status.success() {
@@ -782,6 +829,7 @@ impl WorktreeManager {
     fn unreachable_detached_head(&self, worktree: &Worktree) -> Result<Option<String>, ToolsError> {
         let Ok(head) = git_output(
             &worktree.path,
+            &self.sandbox(),
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
         ) else {
             return Ok(Some("unresolvable HEAD".to_string()));
@@ -790,7 +838,7 @@ impl WorktreeManager {
         if head.is_empty() {
             return Ok(Some("unresolvable HEAD".to_string()));
         }
-        let output = git_command(&worktree.path)
+        let output = git_command(&worktree.path, &self.sandbox())?
             .args([
                 "for-each-ref",
                 &format!("--contains={head}"),
@@ -814,7 +862,7 @@ impl WorktreeManager {
     ///
     /// Returns [`ToolsError::Git`] when the branch cannot be resolved.
     pub fn branch_tip(&self, branch: &str) -> Result<String, ToolsError> {
-        let output = git_command(&self.root)
+        let output = git_command(&self.root, &self.sandbox())?
             .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
             .output()?;
         if !output.status.success() {
@@ -841,7 +889,7 @@ impl WorktreeManager {
         if expected_tip.is_empty() || self.branch_tip(branch)? != expected_tip {
             return Ok(false);
         }
-        let output = git_command(&self.root)
+        let output = git_command(&self.root, &self.sandbox())?
             .args(["branch", "-D", branch])
             .output()?;
         if !output.status.success() {
@@ -853,7 +901,7 @@ impl WorktreeManager {
     }
 
     fn branch_exists(&self, branch: &str) -> Result<bool, ToolsError> {
-        let output = git_command(&self.root)
+        let output = git_command(&self.root, &self.sandbox())?
             .args([
                 "show-ref",
                 "--verify",
@@ -880,22 +928,234 @@ fn os_string_from_bytes(bytes: &[u8]) -> OsString {
     OsString::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-fn git_command(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("--no-pager")
-        .args(["-c", "core.fsmonitor=false"])
-        .args(["-c", &format!("core.hooksPath={NULL_DEV}")])
-        .arg("-C")
-        .arg(cwd)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_PAGER", "cat")
-        .env("PAGER", "cat");
-    command
+fn sandbox_helper() -> Option<PathBuf> {
+    let helper_name = if cfg!(windows) {
+        "fcode-daemon.exe"
+    } else {
+        "fcode-daemon"
+    };
+    let helper = std::env::var("FCODE_SANDBOX_HELPER")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                if exe.file_name().is_some_and(|name| name == helper_name) {
+                    return Some(exe);
+                }
+                let parent = exe.parent()?;
+                let sibling = parent.join(helper_name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+                if parent.file_name().is_some_and(|name| name == "deps")
+                    && let Some(grandparent) = parent.parent()
+                {
+                    let candidate = grandparent.join(helper_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                None
+            })
+        })?;
+    helper.is_file().then_some(helper)
 }
 
-fn git_bytes_output(cwd: &Path, args: &[&OsStr]) -> Result<Output, ToolsError> {
-    let output = git_command(cwd).args(args).output()?;
+const STATIC_GIT_CONFIG: &[(&str, &str)] = &[
+    ("core.fsmonitor", "false"),
+    ("core.pager", "cat"),
+    ("core.editor", "true"),
+    ("sequence.editor", "true"),
+    ("core.sshCommand", "false"),
+    ("core.askPass", "false"),
+    ("credential.helper", ""),
+    ("credential.interactive", "false"),
+    ("gpg.program", "false"),
+    ("gpg.openpgp.program", "false"),
+    ("gpg.x509.program", "false"),
+    ("gpg.ssh.program", "false"),
+    ("commit.gpgsign", "false"),
+    ("tag.gpgsign", "false"),
+    ("diff.external", "false"),
+    ("submodule.recurse", "false"),
+    ("fetch.recurseSubmodules", "false"),
+    ("diff.ignoreSubmodules", "all"),
+    ("status.submoduleSummary", "false"),
+    ("protocol.allow", "never"),
+];
+
+fn apply_managed_git_environment(command: &mut Command) {
+    for (key, value) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("GIT_")
+            || matches!(
+                upper.as_str(),
+                "SSH_AUTH_SOCK" | "SSH_ASKPASS" | "EDITOR" | "VISUAL" | "PAGER"
+            )
+        {
+            continue;
+        }
+        command.env(key, value);
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", NULL_DEV)
+        .env("GIT_CONFIG_SYSTEM", NULL_DEV)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ATTR_GLOBAL", NULL_DEV)
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("GIT_EDITOR", "true")
+        .env("EDITOR", "true")
+        .env("VISUAL", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "false")
+        .env("SSH_ASKPASS", "false")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+}
+
+fn add_managed_git_arguments(command: &mut Command, dynamic_overrides: &[String]) {
+    command.arg("--no-pager");
+    command.args(["-c", &format!("core.hooksPath={NULL_DEV}")]);
+    command.args(["-c", &format!("core.attributesFile={NULL_DEV}")]);
+    for (key, value) in STATIC_GIT_CONFIG {
+        command.args(["-c", &format!("{key}={value}")]);
+    }
+    for override_value in dynamic_overrides {
+        command.args(["-c", override_value]);
+    }
+}
+
+fn build_managed_git_command(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    dynamic_overrides: &[String],
+    use_sandbox: bool,
+) -> Result<Command, ToolsError> {
+    let mut command = if use_sandbox && let Some(helper) = sandbox_helper() {
+        let mut command = Command::new(helper);
+        command.args(["sandbox-exec", "--no-network"]);
+        for extra in &sandbox.extra_writable {
+            command.arg("--rw").arg(extra);
+        }
+        command.arg(&sandbox.workspace).arg("--").arg("git");
+        command
+    } else {
+        Command::new("git")
+    };
+    add_managed_git_arguments(&mut command, dynamic_overrides);
+    command.arg("-C").arg(cwd);
+    apply_managed_git_environment(&mut command);
+    command.current_dir(&sandbox.workspace);
+    Ok(command)
+}
+
+fn config_key_section_var<'a>(key: &'a str, section: &str) -> Option<(&'a str, &'a str)> {
+    if key.len() <= section.len()
+        || !key.is_char_boundary(section.len())
+        || !key[..section.len()].eq_ignore_ascii_case(section)
+        || key.as_bytes().get(section.len()) != Some(&b'.')
+    {
+        return None;
+    }
+    let rest = &key[section.len() + 1..];
+    let (name, var) = rest.rsplit_once('.')?;
+    if name.is_empty() || var.is_empty() {
+        return None;
+    }
+    Some((name, var))
+}
+
+fn discover_repo_command_overrides(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+) -> Result<Vec<String>, ToolsError> {
+    let mut command = build_managed_git_command(cwd, sandbox, &[], false)?;
+    command
+        .args(["config", "--list", "--name-only", "-z"])
+        .stdin(Stdio::null());
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(ToolsError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let mut filter_names = std::collections::BTreeSet::new();
+    let mut merge_names = std::collections::BTreeSet::new();
+    let mut overrides = std::collections::BTreeSet::new();
+    for key in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|bytes| !bytes.is_empty())
+    {
+        let key = String::from_utf8_lossy(key);
+        if let Some((name, var)) = config_key_section_var(&key, "filter")
+            && matches!(
+                var.to_ascii_lowercase().as_str(),
+                "clean" | "smudge" | "process" | "required"
+            )
+        {
+            filter_names.insert(name.to_string());
+        }
+        if let Some((name, var)) = config_key_section_var(&key, "merge")
+            && var.eq_ignore_ascii_case("driver")
+            && !name.is_empty()
+        {
+            merge_names.insert(name.to_string());
+        }
+        if let Some((_, var)) = config_key_section_var(&key, "diff")
+            && matches!(var.to_ascii_lowercase().as_str(), "command" | "textconv")
+        {
+            overrides.insert(format!("{key}="));
+        }
+        if let Some((_, var)) = config_key_section_var(&key, "credential")
+            && var.eq_ignore_ascii_case("helper")
+        {
+            overrides.insert(format!("{key}="));
+        }
+        if let Some((_, var)) = config_key_section_var(&key, "submodule")
+            && var.eq_ignore_ascii_case("update")
+        {
+            overrides.insert(format!("{key}=none"));
+        }
+        if let Some((name, _)) = config_key_section_var(&key, "alias")
+            && !name.is_empty()
+        {
+            overrides.insert(format!("{key}="));
+        }
+        if let Some((name, var)) = config_key_section_var(&key, "gpg")
+            && var.eq_ignore_ascii_case("program")
+            && !name.is_empty()
+        {
+            overrides.insert(format!("{key}=false"));
+        }
+    }
+    for name in filter_names {
+        for var in ["clean", "smudge", "process"] {
+            overrides.insert(format!("filter.{name}.{var}="));
+        }
+        overrides.insert(format!("filter.{name}.required=false"));
+    }
+    for name in merge_names {
+        overrides.insert(format!("merge.{name}.driver=false"));
+    }
+    Ok(overrides.into_iter().collect())
+}
+
+fn git_command(cwd: &Path, sandbox: &GitSandbox) -> Result<Command, ToolsError> {
+    let overrides = discover_repo_command_overrides(cwd, sandbox)?;
+    build_managed_git_command(cwd, sandbox, &overrides, true)
+}
+
+fn git_bytes_output(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    args: &[&OsStr],
+) -> Result<Output, ToolsError> {
+    let output = git_command(cwd, sandbox)?.args(args).output()?;
     if !output.status.success() {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -904,14 +1164,18 @@ fn git_bytes_output(cwd: &Path, args: &[&OsStr]) -> Result<Output, ToolsError> {
     Ok(output)
 }
 
-fn git_output(cwd: &Path, args: &[&OsStr]) -> Result<String, ToolsError> {
-    Ok(String::from_utf8_lossy(&git_bytes_output(cwd, args)?.stdout).into_owned())
+fn git_output(cwd: &Path, sandbox: &GitSandbox, args: &[&OsStr]) -> Result<String, ToolsError> {
+    Ok(String::from_utf8_lossy(&git_bytes_output(cwd, sandbox, args)?.stdout).into_owned())
 }
 
 /// `git diff --no-index` returns status 1 for differences, but also for access
 /// errors; an empty stdout with status 1 means git failed to read the file.
-fn git_no_index_diff_bytes_output(cwd: &Path, args: &[&OsStr]) -> Result<Vec<u8>, ToolsError> {
-    let output = git_command(cwd).args(args).output()?;
+fn git_no_index_diff_bytes_output(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    args: &[&OsStr],
+) -> Result<Vec<u8>, ToolsError> {
+    let output = git_command(cwd, sandbox)?.args(args).output()?;
     if !output.status.success() && (output.status.code() != Some(1) || output.stdout.is_empty()) {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -920,14 +1184,78 @@ fn git_no_index_diff_bytes_output(cwd: &Path, args: &[&OsStr]) -> Result<Vec<u8>
     Ok(output.stdout)
 }
 
-fn git_no_index_diff_output(cwd: &Path, args: &[&OsStr]) -> Result<String, ToolsError> {
-    Ok(String::from_utf8_lossy(&git_no_index_diff_bytes_output(cwd, args)?).into_owned())
+fn git_no_index_diff_output(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    args: &[&OsStr],
+) -> Result<String, ToolsError> {
+    Ok(String::from_utf8_lossy(&git_no_index_diff_bytes_output(cwd, sandbox, args)?).into_owned())
 }
 
-fn git_apply(root: &Path, patch: &[u8], check_only: bool) -> Result<(), ToolsError> {
-    let mut command = git_command(root);
-    // `--whitespace=nowarn` disables the `apply.whitespace` configuration so
-    // git applies exactly the reviewed bytes instead of "fixing" whitespace.
+#[cfg(unix)]
+fn os_string_bytes(value: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_string_bytes(value: &OsStr) -> Vec<u8> {
+    value.to_string_lossy().as_bytes().to_vec()
+}
+
+fn reject_filtered_paths(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    paths: &[&OsStr],
+    name: &str,
+) -> Result<(), ToolsError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut command = git_command(cwd, sandbox)?;
+    command
+        .args(["check-attr", "-z", "--stdin", "filter"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for path in paths {
+            stdin.write_all(&os_string_bytes(path))?;
+            stdin.write_all(&[0])?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(ToolsError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let fields: Vec<&[u8]> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    let (chunks, _) = fields.as_chunks::<3>();
+    for [path, _, value] in chunks {
+        let value = String::from_utf8_lossy(value);
+        if value != "unspecified" && value != "unset" {
+            let path = String::from_utf8_lossy(path);
+            return Err(ToolsError::Git(format!(
+                "refusing worktree `{name}` patch: `{path}` requires git filter `{value}`; managed worktree patches require unfiltered files (for example Git LFS is not supported)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn git_apply_sandboxed(
+    root: &Path,
+    sandbox: &GitSandbox,
+    patch: &[u8],
+    check_only: bool,
+) -> Result<(), ToolsError> {
+    let mut command = git_command(root, sandbox)?;
     // `--whitespace=nowarn` disables the `apply.whitespace` configuration so
     // git applies exactly the reviewed bytes instead of "fixing" whitespace.
     command.args(["apply", "--whitespace=nowarn"]);
@@ -950,6 +1278,15 @@ fn git_apply(root: &Path, patch: &[u8], check_only: bool) -> Result<(), ToolsErr
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn git_apply(root: &Path, patch: &[u8], check_only: bool) -> Result<(), ToolsError> {
+    let sandbox = GitSandbox {
+        workspace: root.to_path_buf(),
+        extra_writable: Vec::new(),
+    };
+    git_apply_sandboxed(root, &sandbox, patch, check_only)
 }
 
 fn reject_unsafe_patch_entries(patch: &[u8], name: &str) -> Result<(), ToolsError> {
@@ -1902,6 +2239,221 @@ mod tests {
             "conflicting root\n"
         );
         assert!(!manager.root().join("added.txt").exists());
+    }
+
+    fn setup_filtered_repo(kind: &str, marker: &Path) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("main-repo");
+        std::fs::create_dir(&root).expect("repo dir");
+        repo_at(&root);
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=evil\n").expect("attributes");
+        std::fs::write(root.join("a.txt"), "base\n").expect("tracked filtered file");
+        git(&root, &["add", ".gitattributes", "a.txt"]);
+        git(&root, &["commit", "-q", "-m", "filtered file"]);
+        let marker = marker.to_string_lossy().replace('\\', "/");
+        let command = match kind {
+            "clean" | "smudge" => format!(": > '{marker}'; cat"),
+            "process" => format!(": > '{marker}'; exit 1"),
+            other => panic!("unknown filter kind {other}"),
+        };
+        git(&root, &["config", &format!("filter.evil.{kind}"), &command]);
+        (dir, root)
+    }
+
+    #[test]
+    fn create_never_runs_repository_defined_filters() {
+        for kind in ["clean", "smudge", "process"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join(format!("create-{kind}.marker"));
+            let (repo_dir, root) = setup_filtered_repo(kind, &marker);
+            let manager = WorktreeManager::open(&root).expect("manager");
+            manager
+                .create("filtered", "HEAD")
+                .unwrap_or_else(|error| panic!("create with {kind} filter: {error}"));
+            assert!(
+                !marker.exists(),
+                "create must not execute repository {kind} filter"
+            );
+            drop(dir);
+            drop(repo_dir);
+        }
+    }
+
+    #[test]
+    fn diff_refuses_filtered_patch_and_never_runs_repository_filters() {
+        for kind in ["clean", "smudge", "process"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join(format!("diff-{kind}.marker"));
+            let (repo_dir, root) = setup_filtered_repo(kind, &marker);
+            let manager = WorktreeManager::open(&root).expect("manager");
+            let worktree = manager.create("filtered", "HEAD").expect("create");
+            std::fs::write(worktree.path.join("a.txt"), "changed\n").expect("write filtered");
+            let error = manager
+                .diff("filtered")
+                .expect_err("filtered files must fail instead of producing a wrong patch");
+            let text = error.to_string();
+            assert!(text.contains("filter"), "{text}");
+            assert!(text.contains("a.txt"), "{text}");
+            assert!(text.contains(kind) || text.contains("evil"), "{text}");
+            assert!(
+                !marker.exists(),
+                "diff must not execute repository {kind} filter"
+            );
+            drop(dir);
+            drop(repo_dir);
+        }
+    }
+
+    #[test]
+    fn apply_never_runs_repository_defined_filters() {
+        for kind in ["clean", "smudge", "process"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join(format!("apply-{kind}.marker"));
+            let (_repo_dir, root) = setup_filtered_repo(kind, &marker);
+            let manager = WorktreeManager::open(&root).expect("manager");
+            let worktree = manager.create("filtered", "HEAD").expect("create");
+            std::fs::write(worktree.path.join("a.txt"), "changed\n").expect("write filtered");
+            let error = manager
+                .apply(
+                    "filtered",
+                    WorktreeApproval {
+                        approved: true,
+                        patch_digest: Some("sha256:unused"),
+                    },
+                )
+                .expect_err("filtered patch must be refused before apply");
+            assert!(error.to_string().contains("filter"), "{error}");
+            assert!(
+                !marker.exists(),
+                "apply must not execute repository {kind} filter"
+            );
+
+            // A repository with a filter configured for unrelated paths still
+            // applies ordinary files without probing the filter command.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join(format!("apply-unrelated-{kind}.marker"));
+            let (repo_dir, root) = setup_filtered_repo(kind, &marker);
+            let manager = WorktreeManager::open(&root).expect("manager");
+            let worktree = manager.create("plain", "HEAD").expect("create");
+            std::fs::write(worktree.path.join("README.md"), "hello\nupdated\n").expect("write");
+            let diff = manager.diff("plain").expect("diff unrelated file");
+            manager
+                .apply(
+                    "plain",
+                    WorktreeApproval {
+                        approved: true,
+                        patch_digest: Some(&diff.patch_digest),
+                    },
+                )
+                .expect("apply unrelated file");
+            assert!(
+                !marker.exists(),
+                "apply must not execute repository {kind} filter for unrelated paths"
+            );
+            drop(dir);
+            drop(repo_dir);
+        }
+    }
+
+    #[test]
+    fn remove_never_runs_repository_defined_filters() {
+        for kind in ["clean", "smudge", "process"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join(format!("remove-{kind}.marker"));
+            let (repo_dir, root) = setup_filtered_repo(kind, &marker);
+            let manager = WorktreeManager::open(&root).expect("manager");
+            let worktree = manager.create("filtered", "HEAD").expect("create");
+            std::fs::write(worktree.path.join("a.txt"), "dirty\n").expect("write filtered");
+            manager.inspect("filtered").expect("inspect");
+            manager.remove("filtered", true).expect("remove");
+            assert!(
+                !marker.exists(),
+                "remove must not execute repository {kind} filter"
+            );
+            drop(dir);
+            drop(repo_dir);
+        }
+    }
+
+    #[test]
+    fn include_worktree_config_and_info_attributes_cannot_define_filters() {
+        for source in ["include", "worktree_config", "info_attributes"] {
+            for kind in ["clean", "smudge", "process"] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let marker = dir.path().join(format!("{source}-{kind}.marker"));
+                let marker_text = marker.to_string_lossy().replace('\\', "/");
+                let command = match kind {
+                    "clean" | "smudge" => format!(": > '{marker_text}'; cat"),
+                    "process" => format!(": > '{marker_text}'; exit 1"),
+                    other => panic!("unknown filter kind {other}"),
+                };
+                let (repo_dir, root) = setup_filtered_repo(kind, &marker);
+                // Restore a filter definition coming from the selected source
+                // instead of local config.
+                git(
+                    &root,
+                    &["config", "--unset", &format!("filter.evil.{kind}")],
+                );
+                match source {
+                    "include" => {
+                        let extra = root.join("extra.gitconfig");
+                        std::fs::write(
+                            &extra,
+                            format!("[filter \"evil\"]\n\t{kind} = {command}\n"),
+                        )
+                        .expect("extra config");
+                        git(
+                            &root,
+                            &["config", "include.path", extra.to_str().expect("path")],
+                        );
+                    }
+                    "worktree_config" => {
+                        git(&root, &["config", "extensions.worktreeConfig", "true"]);
+                        std::fs::write(
+                            root.join(".git").join("config.worktree"),
+                            format!("[filter \"evil\"]\n\t{kind} = {command}\n"),
+                        )
+                        .expect("worktree config");
+                    }
+                    "info_attributes" => {
+                        git(&root, &["config", &format!("filter.evil.{kind}"), &command]);
+                        std::fs::write(root.join(".git/info/attributes"), "*.txt filter=evil\n")
+                            .expect("info attributes");
+                    }
+                    other => panic!("unknown source {other}"),
+                }
+                let manager = WorktreeManager::open(&root).expect("manager");
+                if source == "include" || source == "worktree_config" {
+                    manager
+                        .create("source", "HEAD")
+                        .unwrap_or_else(|error| panic!("create from {source}: {error}"));
+                } else {
+                    manager.create("source", "HEAD").expect("create");
+                }
+                let worktree = manager
+                    .list()
+                    .expect("list")
+                    .into_iter()
+                    .find(|entry| entry.name == "source")
+                    .expect("created worktree");
+                std::fs::write(worktree.path.join("a.txt"), "changed\n").expect("write");
+                let error = manager
+                    .diff("source")
+                    .expect_err("filter from repository config or attributes must be refused");
+                assert!(error.to_string().contains("filter"), "{error}");
+                assert!(
+                    !marker.exists(),
+                    "{source} {kind} filter must not run during create or diff"
+                );
+                manager.remove("source", true).expect("remove");
+                assert!(
+                    !marker.exists(),
+                    "{source} {kind} filter must not run during remove"
+                );
+                drop(dir);
+                drop(repo_dir);
+            }
+        }
     }
 
     #[cfg(unix)]

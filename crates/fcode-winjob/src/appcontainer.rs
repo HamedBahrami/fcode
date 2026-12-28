@@ -20,6 +20,8 @@ pub struct SandboxRequest<'a> {
     pub args: &'a [String],
     /// Workspace root that receives write access.
     pub workspace: &'a Path,
+    /// Additional writable roots scoped to this launch.
+    pub extra_writable: &'a [PathBuf],
     /// Current working directory inside the workspace.
     pub cwd: &'a Path,
     /// Scoped temp directory that receives write access.
@@ -909,6 +911,7 @@ mod imp {
             program,
             args,
             workspace,
+            extra_writable,
             cwd,
             temp_dir,
             read_only,
@@ -959,6 +962,20 @@ mod imp {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             true,
         )?;
+        for extra in extra_writable {
+            if !extra.exists() {
+                continue;
+            }
+            let extra = std::fs::canonicalize(extra)?;
+            grant_ancestor_traverse(&extra, sid.0);
+            grant_access(
+                &extra,
+                sid.0,
+                FILE_ALL_ACCESS,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )?;
+        }
         grant_access(
             &program_path,
             sid.0,

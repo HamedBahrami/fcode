@@ -204,12 +204,21 @@ requests, so a restart cannot silently execute a privileged call.
   environment later cannot move it onto a remote host.
   Worktrees live under the shared sibling directory
   `<repo-parent>/.fcode-worktrees/<name>` on branch `fcode/<name>`.
-- Managed git commands disable repository hooks (`core.hooksPath` points at the
-  null device), disable fsmonitor, disable the pager, and set
-  `GIT_CONFIG_NOSYSTEM=1`. Diff generation uses builtin drivers only
-  (`--no-ext-diff --no-textconv --no-color`). `.gitattributes`-driven filters
-  (clean/smudge/process) still rely on the operator-owned repository and global
-  git configuration; treat untrusted repositories accordingly.
+- Managed worktree git commands run through `fcode-daemon sandbox-exec` with
+  networking disabled; the repository root and shared `.fcode-worktrees`
+  directory are the only writable roots. When the sandbox helper is unavailable
+  the same git-native hardening still applies. Every managed invocation drops
+  inherited `GIT_*` variables, ignores global and system git configuration
+  (`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/`GIT_CONFIG_NOSYSTEM`,
+  `GIT_ATTR_NOSYSTEM`), disables hooks (`core.hooksPath` points at the null
+  device), fsmonitor, pager, editor, ssh and gpg programs, credential helpers,
+  aliases, submodule recursion and lazy fetch, external diff and textconv
+  (`--no-ext-diff --no-textconv --no-color --no-renames`), and neutralizes
+  repository, included, and `config.worktree` filter/merge/diff/credential/
+  submodule command definitions on the command line. `info/attributes` and
+  `.gitattributes` cannot make a repository-defined command run, and a changed
+  or untracked file that requires a filter (for example Git LFS) fails with a
+  clear error instead of producing a wrong patch.
 - Review output exposes lossy `patch` text for display plus `patch_base64` with
   the exact bytes. `patch_digest` is the SHA-256 of the exact bytes; apply and
   `worktree patch` (stdout or `--output`) use those exact bytes, so non-UTF-8

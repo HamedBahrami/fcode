@@ -30,6 +30,9 @@ pub enum SandboxKind {
 pub struct SandboxPolicy {
     /// Writable workspace root.
     pub workspace: PathBuf,
+    /// Additional writable roots scoped to one command (for example a managed
+    /// worktree directory outside the repository root).
+    pub extra_writable: Vec<PathBuf>,
     /// Read-only roots (typically language toolchains and system paths).
     pub read_only: Vec<PathBuf>,
     /// Allow outbound/inbound sockets.
@@ -42,6 +45,7 @@ impl SandboxPolicy {
     pub fn workspace(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            extra_writable: Vec::new(),
             read_only: default_read_only_roots(),
             allow_network: true,
         }
@@ -165,6 +169,23 @@ fn build_seatbelt_profile(
     profile.push_str(&format!(
         "(allow file-write* (subpath {workspace}) (subpath {temp})"
     ));
+    for extra in &policy.extra_writable {
+        if !extra.exists() {
+            continue;
+        }
+        let canonical_extra = std::fs::canonicalize(extra).map_err(|error| {
+            ToolsError::Sandbox(format!(
+                "cannot canonicalize writable path {}: {error}",
+                extra.display()
+            ))
+        })?;
+        if canonical_extra == canonical_workspace
+            || canonical_extra.starts_with(&canonical_workspace)
+        {
+            continue;
+        }
+        profile.push_str(&format!(" (subpath {})", sbpl_literal(&canonical_extra)?));
+    }
     for device in [
         "/dev/null",
         "/dev/zero",
@@ -247,6 +268,7 @@ pub fn run_windows_sandboxed(
             program,
             args,
             workspace: &policy.workspace,
+            extra_writable: &policy.extra_writable,
             cwd,
             temp_dir: &temp,
             read_only: &policy.read_only,
@@ -308,12 +330,20 @@ fn apply_landlock(policy: &SandboxPolicy) -> Result<(), ToolsError> {
     let created = ruleset
         .create()
         .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
-    let created = created
+    let mut created = created
         .add_rules(path_beneath_rules(
             [&policy.workspace],
             AccessFs::from_all(abi),
         ))
         .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+    for extra in &policy.extra_writable {
+        if !extra.exists() {
+            continue;
+        }
+        created = created
+            .add_rules(path_beneath_rules([extra], AccessFs::from_all(abi)))
+            .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+    }
     let created = created
         .add_rules(path_beneath_rules(
             policy.read_only.iter(),

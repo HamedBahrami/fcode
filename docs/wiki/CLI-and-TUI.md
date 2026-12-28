@@ -166,6 +166,10 @@ fcode worktree remove <name> [--force] [--cwd PATH]
   submodules (`160000`). It applies with `--whitespace=nowarn` so
   `apply.whitespace` configuration cannot rewrite reviewed content. It applies
   to the main workspace without committing or merging.
+- Managed git commands never execute repository-configurable filters, hooks,
+  pagers, editors, credential helpers or other commands; a changed file that
+  requires a filter (Git LFS) is refused with a clear error instead of a wrong
+  patch.
 
 HTTP endpoints mirror the CLI: `GET`/`POST /api/v1/worktrees`,
 `GET`/`DELETE /api/v1/worktrees/{name}`, `GET /api/v1/worktrees/{name}/diff`

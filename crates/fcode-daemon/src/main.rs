@@ -302,20 +302,52 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error + Send + 
 
 fn sandbox_exec(args: Vec<String>) -> std::process::ExitCode {
     let mut args = args.into_iter();
-    let Some(workspace) = args.next() else {
+    let mut workspace = None;
+    let mut extra_writable = Vec::new();
+    let mut allow_network = true;
+    let mut program = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                program = args.next();
+                break;
+            }
+            "--no-network" => allow_network = false,
+            "--rw" => {
+                let Some(path) = args.next() else {
+                    eprintln!("fcode-daemon sandbox-exec: --rw requires a path");
+                    return std::process::ExitCode::from(126);
+                };
+                extra_writable.push(std::path::PathBuf::from(path));
+            }
+            other if other.starts_with("--rw=") => {
+                extra_writable.push(std::path::PathBuf::from(&other["--rw=".len()..]));
+            }
+            other if other.starts_with("--") => {
+                eprintln!("fcode-daemon sandbox-exec: unknown option `{other}`");
+                return std::process::ExitCode::from(126);
+            }
+            other => {
+                if workspace.is_some() {
+                    eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
+                    return std::process::ExitCode::from(126);
+                }
+                workspace = Some(other.to_string());
+            }
+        }
+    }
+    let Some(workspace) = workspace else {
         eprintln!("fcode-daemon sandbox-exec: workspace is required");
         return std::process::ExitCode::from(126);
     };
-    if args.next().as_deref() != Some("--") {
-        eprintln!("fcode-daemon sandbox-exec: expected `--` before the program");
-        return std::process::ExitCode::from(126);
-    }
-    let Some(program) = args.next() else {
+    let Some(program) = program else {
         eprintln!("fcode-daemon sandbox-exec: program is required");
         return std::process::ExitCode::from(126);
     };
     let program_args: Vec<String> = args.collect();
-    let policy = fcode_tools::SandboxPolicy::workspace(&workspace);
+    let mut policy = fcode_tools::SandboxPolicy::workspace(&workspace);
+    policy.extra_writable = extra_writable;
+    policy.allow_network = allow_network;
 
     #[cfg(target_os = "linux")]
     {
