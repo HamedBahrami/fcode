@@ -12,7 +12,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fcode_protocol::SessionId;
 use fcode_tools::{
-    ToolsError, Worktree, WorktreeApplication, WorktreeDiff, WorktreeInspection, WorktreeManager,
+    ToolsError, Worktree, WorktreeApplication, WorktreeApproval, WorktreeDiff, WorktreeInspection,
+    WorktreeManager, WorktreeState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -62,6 +63,12 @@ impl WorktreeSelection {
                 })
             }
             Value::Object(map) => {
+                if let Some(unknown) = map
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "enabled" | "name" | "base"))
+                {
+                    return Err(format!("unknown worktree option `{unknown}`"));
+                }
                 let enabled = map.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let name = map
                     .get("name")
@@ -114,6 +121,7 @@ struct ApplyWorktreeBody {
     cwd: Option<String>,
     approved: Option<bool>,
     confirm: Option<bool>,
+    patch_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,9 +143,11 @@ pub fn tools_error(error: &ToolsError) -> (StatusCode, Json<ApiError>) {
         ToolsError::WorktreeNotFound(_) => (StatusCode::NOT_FOUND, "worktree_not_found"),
         ToolsError::WorktreeConflict(_) => (StatusCode::CONFLICT, "worktree_conflict"),
         ToolsError::WorktreeDirty(_, _) => (StatusCode::CONFLICT, "worktree_dirty"),
+        ToolsError::WorktreeUnreadable(_) => (StatusCode::CONFLICT, "worktree_unreadable"),
         ToolsError::WorktreeApprovalRequired(_) => {
             (StatusCode::BAD_REQUEST, "worktree_approval_required")
         }
+        ToolsError::WorktreePatchChanged(_) => (StatusCode::CONFLICT, "worktree_patch_changed"),
         ToolsError::NotRepository(_) => (StatusCode::BAD_REQUEST, "not_a_repository"),
         ToolsError::InvalidWorktreeName(_) | ToolsError::InvalidRevision(_) => {
             (StatusCode::BAD_REQUEST, "invalid_worktree")
@@ -219,22 +229,29 @@ pub(crate) fn worktree_json(worktree: &Worktree) -> Value {
         "name": worktree.name,
         "path": worktree.path,
         "branch": worktree.branch,
+        "detached": worktree.detached,
     })
 }
 
 fn inspection_json(inspection: &WorktreeInspection) -> Value {
-    json!({
+    let mut value = json!({
         "name": inspection.name,
         "path": inspection.path,
         "branch": inspection.branch,
+        "detached": inspection.detached,
+        "state": inspection.state.as_str(),
         "dirty": inspection.dirty,
-        "clean": !inspection.dirty,
+        "clean": !inspection.dirty && inspection.state.is_readable(),
         "staged": inspection.staged,
         "unstaged": inspection.unstaged,
         "untracked": inspection.untracked,
         "changed_files": inspection.changed_files,
         "head": inspection.head,
-    })
+    });
+    if let Some(error) = &inspection.error {
+        value["error"] = json!(error);
+    }
+    value
 }
 
 fn diff_json(diff: &WorktreeDiff) -> Value {
@@ -248,8 +265,11 @@ fn diff_json(diff: &WorktreeDiff) -> Value {
         "unstaged": diff.unstaged,
         "untracked": diff.untracked,
         "changed_files": diff.changed_files,
+        "skipped_untracked": diff.skipped_untracked,
         "stat": diff.stat,
         "patch": diff.patch,
+        "patch_base64": diff.patch_base64,
+        "patch_digest": diff.patch_digest,
     })
 }
 
@@ -264,10 +284,55 @@ fn application_json(application: &WorktreeApplication) -> Value {
     })
 }
 
-pub(crate) fn cleanup_created(manager: Option<&WorktreeManager>, worktree: Option<&Worktree>) {
-    if let (Some(manager), Some(worktree)) = (manager, worktree) {
-        let _ = manager.remove(&worktree.name, false);
+/// Roll back a worktree created for a session that failed to start.
+///
+/// Never deletes uncommitted changes or a branch whose tip advanced after
+/// creation: on any unexpected state it returns an error so callers can report
+/// the retained worktree instead of hiding cleanup failures.
+pub(crate) fn cleanup_created(
+    manager: Option<&WorktreeManager>,
+    worktree: Option<&Worktree>,
+    created_tip: Option<&str>,
+) -> Result<(), String> {
+    let (Some(manager), Some(worktree)) = (manager, worktree) else {
+        return Ok(());
+    };
+    let inspection = manager.inspect_entry(worktree);
+    if inspection.state == WorktreeState::Unreadable {
+        return Err(format!(
+            "cannot inspect worktree `{}`: {}",
+            worktree.name,
+            inspection
+                .error
+                .unwrap_or_else(|| "worktree is unreadable".to_string())
+        ));
     }
+    if inspection.dirty {
+        return Err(format!(
+            "worktree `{}` has uncommitted changes: {}; keeping it for review",
+            worktree.name,
+            inspection.changed_files.join(", ")
+        ));
+    }
+    if let Err(error) = manager.remove(&worktree.name, false) {
+        // `git branch -d` refuses an unmerged branch even when the worktree
+        // was just created from an unmerged topic commit. Delete that branch
+        // only if its tip is unchanged since creation, so no new work is lost.
+        let current_tip = created_tip.and_then(|_| manager.branch_tip(&worktree.branch).ok());
+        if let (Some(expected), Some(current)) = (created_tip, current_tip.as_deref())
+            && expected == current
+            && manager
+                .delete_branch_if_unchanged(&worktree.branch, expected)
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "failed to clean up worktree `{}`: {error}; branch `{}` was kept",
+            worktree.name, worktree.branch
+        ));
+    }
+    Ok(())
 }
 
 async fn list_worktrees(
@@ -279,12 +344,8 @@ async fn list_worktrees(
     let listed = manager.list().map_err(|error| tools_error(&error))?;
     let worktrees = listed
         .into_iter()
-        .map(|worktree| {
-            let inspection = manager.inspect_entry(&worktree)?;
-            Ok(inspection_json(&inspection))
-        })
-        .collect::<Result<Vec<_>, ToolsError>>()
-        .map_err(|error| tools_error(&error))?;
+        .map(|worktree| inspection_json(&manager.inspect_entry(&worktree)))
+        .collect::<Vec<_>>();
     Ok(Json(json!({
         "repository": manager.root(),
         "worktrees": worktrees,
@@ -314,9 +375,25 @@ async fn create_worktree(
     let worktree = manager
         .create(&name, &base)
         .map_err(|error| tools_error(&error))?;
-    let inspection = manager
-        .inspect(&worktree.name)
-        .map_err(|error| tools_error(&error))?;
+    let branch_tip = manager.branch_tip(&worktree.branch).ok();
+    let inspection = match manager.inspect(&worktree.name) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            return Err(
+                match cleanup_created(Some(&manager), Some(&worktree), branch_tip.as_deref()) {
+                    Ok(()) => tools_error(&error),
+                    Err(cleanup_error) => api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "worktree_rollback_failed",
+                        format!(
+                            "inspect worktree `{}` failed: {error}; rollback failed: {cleanup_error}",
+                            worktree.name
+                        ),
+                    ),
+                },
+            );
+        }
+    };
     Ok(Json(json!({
         "repository": manager.root(),
         "worktree": worktree_json(&worktree),
@@ -361,10 +438,13 @@ async fn apply_worktree(
 ) -> ApiResult<Value> {
     let cwd = resolve_cwd(body.cwd)?;
     let manager = open_manager(&cwd)?;
-    let approved = body.approved.unwrap_or(false) || body.confirm.unwrap_or(false);
+    let approval = WorktreeApproval {
+        approved: body.approved.unwrap_or(false) || body.confirm.unwrap_or(false),
+        patch_digest: body.patch_digest.as_deref(),
+    };
     let _guard = lock_for_root(&state, manager.root()).await?;
     let application = manager
-        .apply(&name, approved)
+        .apply(&name, approval)
         .map_err(|error| tools_error(&error))?;
     Ok(Json(json!({
         "repository": manager.root(),
@@ -425,4 +505,78 @@ pub fn router() -> Router<Arc<DaemonState>> {
             "/api/v1/worktrees/{name}/remove",
             post(remove_worktree_post),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fcode_tools::WorktreeState;
+    use serde_json::json;
+
+    #[test]
+    fn worktree_selection_rejects_unknown_object_keys() {
+        let error = serde_json::from_value::<WorktreeSelection>(json!({
+            "name": "lane",
+            "base": "HEAD",
+            "bogus": true,
+        }))
+        .expect_err("unknown key must fail");
+        assert!(error.to_string().contains("bogus"), "{error}");
+
+        let valid: WorktreeSelection = serde_json::from_value(json!({
+            "enabled": true,
+            "name": "lane",
+            "base": "HEAD~1",
+        }))
+        .expect("known keys accepted");
+        assert_eq!(valid.name.as_deref(), Some("lane"));
+        assert_eq!(valid.base.as_deref(), Some("HEAD~1"));
+    }
+
+    #[test]
+    fn inspection_json_reports_states_and_unreadable_error() {
+        let inspection = WorktreeInspection {
+            name: "lane".to_string(),
+            path: PathBuf::from("/repo/.fcode-worktrees/lane"),
+            branch: "fcode/lane".to_string(),
+            detached: false,
+            state: WorktreeState::Unreadable,
+            error: Some("git failed".to_string()),
+            dirty: false,
+            staged: false,
+            unstaged: false,
+            untracked: false,
+            changed_files: Vec::new(),
+            head: String::new(),
+        };
+        let value = inspection_json(&inspection);
+        assert_eq!(value["state"], json!("unreadable"));
+        assert_eq!(value["clean"], json!(false));
+        assert_eq!(value["error"], json!("git failed"));
+    }
+
+    #[test]
+    fn diff_json_exposes_exact_patch_base64_and_skipped_entries() {
+        let diff = WorktreeDiff {
+            name: "lane".to_string(),
+            path: PathBuf::from("/repo/.fcode-worktrees/lane"),
+            branch: "fcode/lane".to_string(),
+            base: "abc".to_string(),
+            dirty: true,
+            staged: false,
+            unstaged: true,
+            untracked: true,
+            changed_files: vec!["a.txt".to_string()],
+            skipped_untracked: vec!["embedded/".to_string()],
+            stat: " a.txt | 1 +\n".to_string(),
+            patch: "display".to_string(),
+            patch_bytes: b"display".to_vec(),
+            patch_base64: "ZGlzcGxheQ==".to_string(),
+            patch_digest: "sha256:00".to_string(),
+        };
+        let value = diff_json(&diff);
+        assert_eq!(value["patch"], json!("display"));
+        assert_eq!(value["patch_base64"], json!("ZGlzcGxheQ=="));
+        assert_eq!(value["skipped_untracked"], json!(["embedded/"]));
+    }
 }

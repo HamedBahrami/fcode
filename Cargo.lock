@@ -834,6 +834,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "dunce",
  "fcode-acp",
  "fcode-brand",
@@ -1001,6 +1002,7 @@ dependencies = [
 name = "fcode-tools"
 version = "1.0.9"
 dependencies = [
+ "base64 0.23.1",
  "fcode-protocol",
  "fcode-winjob",
  "gix",

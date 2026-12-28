@@ -23,7 +23,8 @@ pub use search::{
     SearchKind,
 };
 pub use worktree::{
-    Worktree, WorktreeApplication, WorktreeDiff, WorktreeInspection, WorktreeManager,
+    Worktree, WorktreeApplication, WorktreeApproval, WorktreeDiff, WorktreeInspection,
+    WorktreeManager, WorktreeState,
 };
 
 /// Package identifier for this crate.

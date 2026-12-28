@@ -76,9 +76,15 @@ pub enum ToolsError {
         "worktree `{0}` has uncommitted changes: {1}; review, commit, or pass force to discard them"
     )]
     WorktreeDirty(String, String),
+    /// The managed worktree exists but its state cannot be read.
+    #[error("worktree `{0}` is unreadable; pass force to remove it after checking its contents")]
+    WorktreeUnreadable(String),
     /// A worktree patch needs explicit human approval before it may be applied.
     #[error("worktree `{0}` patch requires explicit human approval after diff review")]
     WorktreeApprovalRequired(String),
+    /// The worktree changed after the reviewed patch digest was issued.
+    #[error("worktree `{0}` changed after review; re-review the patch before applying")]
+    WorktreePatchChanged(String),
     /// The operating-system sandbox is unavailable on this host.
     #[error("sandbox unavailable: {0}")]
     SandboxUnavailable(String),

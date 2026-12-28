@@ -35,6 +35,7 @@ USAGE:
     fcode connectors <COMMAND>   Show one-click connector templates
     fcode workspaces <COMMAND>   Recent, pinned, and remembered workspaces
     fcode tree                   List fcode git worktrees
+    fcode worktree <COMMAND>     create, list, inspect, diff, patch, apply, remove
     fcode bench [--json]         Run reproducible local micro-benchmarks
     fcode doctor [--redact]      Diagnose credentials, daemon, and data dir
     fcode bug-report [--json]    Generate a PII-scrubbed GitHub issue draft
@@ -46,6 +47,7 @@ RUN OPTIONS:
     --model <ROUTE>    Provider/model (default: FCODE_MODEL or first ready model)
     --max-steps <N>    Agent step budget per turn (4..512, default 64)
     --runtime-mode <mode>  approval-required, auto-accept-edits, auto, or full-access
+    --worktree [name]  Isolate this session in a git worktree
     --json             Machine-readable final object
     --output-format <fmt>  text, json, or stream-json (NDJSON events)
 
@@ -54,6 +56,15 @@ SWARM OPTIONS:
     --plan-model <ROUTE>  --critic-model <ROUTE>  --worker-model <ROUTE>
     --parallel <1-4>      --no-worktrees
     --json
+
+WORKTREE OPTIONS:
+    --cwd <PATH>          Workspace (default: current directory)
+    --base <REV>          Base revision for create (default: HEAD, e.g. HEAD~1 or HEAD^)
+    --output, -o <PATH>   Write exact patch bytes to a file (patch)
+    --digest <SHA256>     Require the reviewed patch digest before applying (apply)
+    --yes, --approve      Confirm applying a reviewed patch (apply)
+    --force               Remove a dirty or unreadable worktree or unmerged branch (remove)
+    --json                Machine-readable JSON output
 ```
 
 There is no built-in default route. `fcode run` resolves `--model`, then
@@ -110,6 +121,51 @@ fcode swarm --cwd ~/repo \
 - `--json` emits the swarm event stream instead of the human summary.
 
 Details in [Swarm Orchestration](Swarm-Orchestration).
+
+## Worktree isolation
+
+`fcode --worktree [name]` (TUI) and `fcode run --worktree [name]` start a new
+session in a git worktree on branch `fcode/<name>` under the shared sibling
+directory `<repo-parent>/.fcode-worktrees/<name>`. The base revision defaults
+to `HEAD` and accepts ancestry syntax such as `HEAD~1` or `HEAD^`; a name
+clash returns a clear conflict error. Session worktree isolation requires the
+local environment and is not combined with `--session`/`--resume`.
+
+Manage worktrees from the CLI or the daemon JSON API:
+
+```bash
+fcode worktree create [name] [--base REV] [--cwd PATH] [--json]
+fcode worktree list [--cwd PATH] [--json]
+fcode worktree inspect <name> [--cwd PATH] [--json]
+fcode worktree diff <name> [--cwd PATH] [--json]
+fcode worktree patch <name> --output FILE [--cwd PATH]
+fcode worktree apply <name> --digest sha256:<hex> --yes [--cwd PATH]
+fcode worktree remove <name> [--force] [--cwd PATH]
+```
+
+- `list` keeps detached, stale (missing path or pruned branch), and unreadable
+  managed worktrees visible with a `state` of `ready`, `detached`, `stale`, or
+  `unreadable`; one bad entry never fails the list. Stale entries can be
+  removed without force; unreadable or dirty entries require `--force`.
+- `diff` reports `changed_files`, skipped untracked non-file entries
+  (`skipped_untracked`), display text `patch`, exact bytes `patch_base64`, and
+  `patch_digest`, the SHA-256 of the exact bytes. Without a merge base between
+  the root `HEAD` and the worktree `HEAD`, `diff` fails with a clear error
+  instead of guessing a base. Untracked embedded repositories and directory
+  symlinks are skipped and listed, never passed to `git diff --no-index`.
+- `patch --output` writes the exact decoded patch bytes.
+- `apply` requires explicit approval and the reviewed digest, recomputes the
+  diff, refuses patches changed since review, refuses conflict patches without
+  partial application, and refuses patches that create symlinks (`120000`) or
+  submodules (`160000`). It applies to the main workspace without committing or
+  merging.
+
+HTTP endpoints mirror the CLI: `GET`/`POST /api/v1/worktrees`,
+`GET`/`DELETE /api/v1/worktrees/{name}`, `GET /api/v1/worktrees/{name}/diff`
+(alias `/patch`), `POST /api/v1/worktrees/{name}/apply`, and
+`POST /api/v1/worktrees/{name}/remove`. Session creation accepts
+`"worktree": true | "name" | {"enabled", "name", "base"}`; unknown keys are
+rejected. See [SECURITY_MODEL](../SECURITY_MODEL.md) for the isolation boundary.
 
 ## Diagnostics and inventory
 

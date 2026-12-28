@@ -175,12 +175,8 @@ impl DaemonProcess {
     fn spawn(root: &Path, llm_url: &str) -> Self {
         let data_dir = root.join("data");
         let config_dir = root.join("config");
-        let bin_dir = root.join("bin");
         std::fs::create_dir_all(data_dir.join("ipc")).expect("data");
         std::fs::create_dir_all(config_dir.join("plugins")).expect("config");
-        std::fs::create_dir_all(&bin_dir).expect("bin");
-        let fcode_bin = PathBuf::from(env!("CARGO_BIN_EXE_fcode"));
-        let _ = std::fs::copy(&fcode_bin, bin_dir.join("fcode"));
         std::fs::write(
             config_dir.join("providers.toml"),
             format!(
@@ -190,7 +186,7 @@ impl DaemonProcess {
         .expect("providers.toml");
         let port = free_port();
         let base = format!("http://127.0.0.1:{port}");
-        let child = spawn_daemon_process(&data_dir, &config_dir, &bin_dir, port);
+        let child = spawn_daemon_process(&data_dir, &config_dir, port);
         Self {
             child,
             base,
@@ -199,11 +195,10 @@ impl DaemonProcess {
         }
     }
 
-    fn restart(&mut self, root: &Path) {
-        let bin_dir = root.join("bin");
+    fn restart(&mut self) {
         let port = free_port();
         self.base = format!("http://127.0.0.1:{port}");
-        self.child = spawn_daemon_process(&self.data_dir, &self.config_dir, &bin_dir, port);
+        self.child = spawn_daemon_process(&self.data_dir, &self.config_dir, port);
     }
 
     fn kill(&mut self) {
@@ -218,6 +213,36 @@ impl DaemonProcess {
     fn lock_dir(&self) -> PathBuf {
         self.data_dir.join("workspace-locks")
     }
+
+    /// Poll `/healthz` and fail with the daemon exit status and captured output
+    /// so startup failures never appear as an unexplained timeout.
+    async fn wait_health(&mut self, client: &reqwest::Client, phase: &str) {
+        let output_path = self.data_dir.join("daemon.err");
+        for _ in 0..300 {
+            if let Some(status) = self
+                .child
+                .try_wait()
+                .unwrap_or_else(|error| panic!("daemon wait failed: {error}"))
+            {
+                panic!(
+                    "{phase}: daemon exited with {status} before becoming healthy at {}\n--- captured daemon output ---\n{}",
+                    self.base,
+                    std::fs::read_to_string(&output_path).unwrap_or_default()
+                );
+            }
+            if let Ok(response) = client.get(format!("{}/healthz", self.base)).send().await
+                && response.status().is_success()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "{phase}: daemon did not become healthy at {}\n--- captured daemon output ---\n{}",
+            self.base,
+            std::fs::read_to_string(&output_path).unwrap_or_default()
+        );
+    }
 }
 
 impl Drop for DaemonProcess {
@@ -227,40 +252,51 @@ impl Drop for DaemonProcess {
     }
 }
 
-fn spawn_daemon_process(data_dir: &Path, config_dir: &Path, bin_dir: &Path, port: u16) -> Child {
-    let mut path = bin_dir.display().to_string();
-    if let Ok(existing) = std::env::var("PATH") {
-        path.push(':');
-        path.push_str(&existing);
+fn spawn_daemon_process(data_dir: &Path, config_dir: &Path, port: u16) -> Child {
+    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_fcode"))
+        .parent()
+        .expect("bin dir")
+        .to_path_buf();
+    let mut path_entries = vec![bin_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
     }
+    let path = std::env::join_paths(path_entries).expect("PATH");
+    // Windows IPC uses a named pipe; a filesystem path under `data/ipc`
+    // cannot be created by `ServerOptions::create` and stops daemon startup
+    // before the HTTP listener binds.
+    let socket = if cfg!(windows) {
+        PathBuf::from(format!(
+            r"\\.\pipe\fcode-v110-locks-{}-{}",
+            std::process::id(),
+            port
+        ))
+    } else {
+        data_dir.join("ipc").join("fcode.sock")
+    };
+    let output = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("daemon.err"))
+        .expect("daemon.err");
     Command::new(env!("CARGO_BIN_EXE_fcode-daemon"))
         .arg("--db")
         .arg(data_dir.join("fcode.sqlite3"))
         .arg("--http")
         .arg(format!("127.0.0.1:{port}"))
         .arg("--socket")
-        .arg(data_dir.join("ipc").join("fcode.sock"))
+        .arg(socket)
         .env("FCODE_DATA_DIR", data_dir)
         .env("FCODE_CONFIG_DIR", config_dir)
         .env("PATH", path)
         .env_remove("VULTR_INFERENCE_API_KEY")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(
+            output.try_clone().expect("clone daemon output"),
+        ))
+        .stderr(Stdio::from(output))
         .spawn()
         .expect("spawn daemon")
-}
-
-async fn wait_health(client: &reqwest::Client, base: &str) -> bool {
-    for _ in 0..300 {
-        if let Ok(response) = client.get(format!("{base}/healthz")).send().await
-            && response.status().is_success()
-        {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    false
 }
 
 fn sqlite_wal_path(db: &Path) -> PathBuf {
@@ -315,12 +351,15 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
     let repo = root.path().join("repo");
     init_repo(&repo);
     let hook = repo.join(".git").join("hooks").join("pre-commit");
+    let started_marker = repo.join(".hook-started");
+    let done_marker = repo.join(".hook-done");
+    let shell_path = |path: &Path| path.display().to_string().replace('\\', "/");
     std::fs::write(
         &hook,
         format!(
             "#!/bin/sh\necho started > \"{}\"\nsleep 2\necho done > \"{}\"\nexit 1\n",
-            repo.join(".hook-started").display(),
-            repo.join(".hook-done").display()
+            shell_path(&started_marker),
+            shell_path(&done_marker)
         ),
     )
     .expect("hook");
@@ -338,10 +377,7 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
         .timeout(Duration::from_secs(5))
         .build()
         .expect("client");
-    assert!(
-        wait_health(&client, &daemon.base).await,
-        "daemon did not become healthy"
-    );
+    daemon.wait_health(&client, "initial daemon startup").await;
     let cwd = repo.display().to_string();
     let (status, created_a) = http_json(
         &client,
@@ -366,7 +402,6 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
-    let started_marker = repo.join(".hook-started");
     let mut started = false;
     for _ in 0..100 {
         if started_marker.exists() {
@@ -452,11 +487,8 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
     );
     assert_journal_integrity(&db, &[session_a, session_b]);
 
-    daemon.restart(root.path());
-    assert!(
-        wait_health(&client, &daemon.base).await,
-        "restarted daemon did not become healthy"
-    );
+    daemon.restart();
+    daemon.wait_health(&client, "restarted daemon").await;
     let lock_files: Vec<_> = std::fs::read_dir(daemon.lock_dir())
         .map(|entries| {
             entries
@@ -523,15 +555,12 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
         .to_string();
 
     let llm_url = spawn_fake_llm().await;
-    let daemon = DaemonProcess::spawn(root.path(), &llm_url);
+    let mut daemon = DaemonProcess::spawn(root.path(), &llm_url);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .expect("client");
-    assert!(
-        wait_health(&client, &daemon.base).await,
-        "daemon did not become healthy"
-    );
+    daemon.wait_health(&client, "initial daemon startup").await;
     let cwd = repo.display().to_string();
     let encoded_cwd: String = url::form_urlencoded::byte_serialize(cwd.as_bytes()).collect();
     let (status, created) = http_json(
@@ -606,6 +635,8 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
     .await;
     assert_eq!(status, StatusCode::OK, "{diff}");
     let patch = diff["diff"]["patch"].as_str().expect("patch");
+    let patch_digest = diff["diff"]["patch_digest"].as_str().expect("patch digest");
+    assert!(patch_digest.starts_with("sha256:"));
     assert!(patch.contains("updated"), "{patch}");
     assert!(patch.contains("extra.txt"), "{patch}");
     assert!(
@@ -619,22 +650,54 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
         &client,
         "POST",
         &format!("{}/api/v1/worktrees/session-one/apply", daemon.base),
-        Some(json!({"cwd": cwd, "approved": false})),
+        Some(json!({"cwd": cwd, "approved": false, "patch_digest": patch_digest})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(refused["code"], json!("worktree_approval_required"));
-    assert_eq!(
-        std::fs::read_to_string(repo.join("README.md")).expect("read root"),
-        "seed\n"
-    );
-    assert!(!repo.join("extra.txt").exists());
+    let (status, missing_digest) = http_json(
+        &client,
+        "POST",
+        &format!("{}/api/v1/worktrees/session-one/apply", daemon.base),
+        Some(json!({"cwd": cwd, "approved": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_digest}");
+    assert_eq!(missing_digest["code"], json!("worktree_approval_required"));
+
+    // A change after review must invalidate the previously approved digest.
+    std::fs::write(worktree_path.join("README.md"), "seed\nlate edit\n").expect("late edit");
+    let (status, stale) = http_json(
+        &client,
+        "POST",
+        &format!("{}/api/v1/worktrees/session-one/apply", daemon.base),
+        Some(json!({"cwd": cwd, "approved": true, "patch_digest": patch_digest})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["code"], json!("worktree_patch_changed"));
+
+    let (status, fresh_diff) = http_json(
+        &client,
+        "GET",
+        &format!(
+            "{}/api/v1/worktrees/session-one/diff?cwd={encoded_cwd}",
+            daemon.base
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fresh_diff}");
+    let fresh_digest = fresh_diff["diff"]["patch_digest"]
+        .as_str()
+        .expect("fresh patch digest");
+    assert_ne!(fresh_digest, patch_digest);
 
     let (status, applied) = http_json(
         &client,
         "POST",
         &format!("{}/api/v1/worktrees/session-one/apply", daemon.base),
-        Some(json!({"cwd": cwd, "approved": true})),
+        Some(json!({"cwd": cwd, "approved": true, "patch_digest": fresh_digest})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{applied}");
@@ -642,7 +705,7 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
     assert_eq!(applied["apply"]["merged"], json!(false));
     assert_eq!(
         std::fs::read_to_string(repo.join("README.md")).expect("read root"),
-        "seed\nupdated\n"
+        "seed\nlate edit\n"
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("extra.txt")).expect("read extra"),

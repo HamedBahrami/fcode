@@ -196,6 +196,33 @@ requests, so a restart cannot silently execute a privileged call.
   worktrees.
 - Critic veto stops all workers.
 
+### Worktree isolation and patch application
+
+- Session worktree isolation (`--worktree` and `POST /api/v1/sessions` with a
+  `worktree` selection) is local-only; remote environments are rejected.
+  Worktrees live under the shared sibling directory
+  `<repo-parent>/.fcode-worktrees/<name>` on branch `fcode/<name>`.
+- Managed git commands disable repository hooks (`core.hooksPath` points at the
+  null device), disable fsmonitor, disable the pager, and set
+  `GIT_CONFIG_NOSYSTEM=1`. Diff generation uses builtin drivers only
+  (`--no-ext-diff --no-textconv --no-color`). `.gitattributes`-driven filters
+  (clean/smudge/process) still rely on the operator-owned repository and global
+  git configuration; treat untrusted repositories accordingly.
+- Review output exposes lossy `patch` text for display plus `patch_base64` with
+  the exact bytes. `patch_digest` is the SHA-256 of the exact bytes; apply and
+  `worktree patch --output` use those exact bytes, so non-UTF-8 content and
+  paths survive unchanged.
+- Applying requires explicit human approval bound to the reviewed digest; a
+  digest mismatch, a conflicting root workspace, or a missing merge base fails
+  without partial application. Patches that create a symlink (`120000`) or
+  submodule (`160000`) entry are refused, and untracked non-file entries
+  (embedded repositories, directory symlinks) are skipped and reported in
+  `skipped_untracked`. Apply never commits or merges.
+- Listing reports each entry with a state (`ready`, `detached`, `stale`, or
+  `unreadable`) and never fails because one managed worktree is detached,
+  missing, pruned, or unreadable; removal uses safe branch deletion unless
+  `force` is passed, and unreadable/dirty worktrees need `force`.
+
 ---
 
 ## 8. Network

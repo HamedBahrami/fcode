@@ -115,10 +115,28 @@ struct RunOptions {
 
 fn is_worktree_name_candidate(value: &str) -> bool {
     !value.is_empty()
+        && !value.starts_with('-')
         && value.len() <= 64
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn shell_quote(value: &str) -> String {
+    if cfg!(windows) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn review_hint(name: &str, cwd: &Path) -> String {
+    format!(
+        "\nreview worktree {} with `fcode worktree diff {} --cwd {}`; changes are not auto-merged",
+        name,
+        name,
+        shell_quote(&cwd.display().to_string())
+    )
 }
 
 fn has_following_prompt(args: &[String], start: usize) -> bool {
@@ -188,7 +206,8 @@ fn parse_run(args: Vec<String>) -> Result<RunOptions, String> {
                 let next = args.get(index + 1);
                 let name = next
                     .filter(|value| {
-                        is_worktree_name_candidate(value) && has_following_prompt(&args, index + 2)
+                        is_worktree_name_candidate(value)
+                            && (!prompt.is_empty() || has_following_prompt(&args, index + 2))
                     })
                     .cloned();
                 if name.is_some() {
@@ -379,9 +398,8 @@ pub(super) async fn cmd_run(args: Vec<String>) -> Result<(), RunFailure> {
             }
             if !worktree.is_null() {
                 println!(
-                    "\nreview worktree {} with `fcode worktree diff {}`; changes are not auto-merged",
-                    worktree["name"].as_str().unwrap_or(""),
-                    worktree["name"].as_str().unwrap_or("")
+                    "{}",
+                    review_hint(worktree["name"].as_str().unwrap_or(""), &options.cwd)
                 );
             }
             if let Some(spend) = &spend {
@@ -1011,5 +1029,60 @@ mod tests {
         assert_eq!(seqs, (1..=203).collect::<Vec<_>>());
         assert_eq!(after, 203);
         server.abort();
+    }
+
+    #[test]
+    fn parse_run_counts_existing_prompt_before_worktree_name() {
+        let options = parse_run(vec![
+            "fix the tests".to_string(),
+            "--worktree".to_string(),
+            "review-lane".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(options.worktree, Some(Some("review-lane".to_string())));
+        assert_eq!(options.prompt, "fix the tests");
+    }
+
+    #[test]
+    fn parse_run_never_consumes_another_option_as_worktree_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = parse_run(vec![
+            "--worktree".to_string(),
+            "--cwd".to_string(),
+            dir.path().display().to_string(),
+            "fix tests".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(options.worktree, Some(None));
+        assert_eq!(
+            options.cwd,
+            dunce::canonicalize(dir.path()).expect("canonical")
+        );
+        assert_eq!(options.prompt, "fix tests");
+
+        let error = parse_run(vec![
+            "--worktree".to_string(),
+            "--runtime-mode".to_string(),
+            "approval-required".to_string(),
+            "fix tests".to_string(),
+        ])
+        .err()
+        .expect("headless rejection must still fire");
+        assert!(error.contains("interactive approval surface"), "{error}");
+    }
+
+    #[test]
+    fn review_hint_includes_quoted_selected_workspace() {
+        let cwd = if cfg!(windows) {
+            Path::new(r"C:\work\my repo")
+        } else {
+            Path::new("/work/my repo")
+        };
+        let hint = review_hint("lane", cwd);
+        assert!(hint.contains("fcode worktree diff lane --cwd "), "{hint}");
+        assert!(
+            hint.contains(&shell_quote(&cwd.display().to_string())),
+            "{hint}"
+        );
     }
 }

@@ -81,6 +81,15 @@ SWARM OPTIONS:
     --plan-model <ROUTE>  --critic-model <ROUTE>  --worker-model <ROUTE>
     --parallel <1-4>      --no-worktrees
     --json
+
+WORKTREE OPTIONS:
+    --cwd <PATH>          Workspace (default: current directory)
+    --base <REV>          Base revision for create (default: HEAD, e.g. HEAD~1 or HEAD^)
+    --output, -o <PATH>   Write exact patch bytes to a file (patch)
+    --digest <SHA256>     Require the reviewed patch digest before applying (apply)
+    --yes, --approve      Confirm applying a reviewed patch (apply)
+    --force               Remove a dirty or unreadable worktree or unmerged branch (remove)
+    --json                Machine-readable JSON output
 ";
 
 /// Entry point invoked by the `fcode` binary.
@@ -329,10 +338,73 @@ fn strip_cwd_args(args: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Resolve the workspace sent to the daemon for a TUI worktree request.
+///
+/// A local daemon shares the caller's filesystem, so canonicalizing relative
+/// paths avoids creating the worktree against the daemon's own cwd. An
+/// explicit remote daemon cannot inspect the caller's filesystem and therefore
+/// requires an absolute daemon-side path.
+fn resolve_tui_worktree_cwd(args: &[String], explicit_daemon: bool) -> Result<PathBuf, String> {
+    let selected = extract_cwd_arg(args);
+    if explicit_daemon {
+        match selected {
+            Some(path) if path.is_absolute() => Ok(path),
+            _ => Err(
+                "--worktree with an explicit --daemon requires an absolute --cwd on the daemon host"
+                    .to_string(),
+            ),
+        }
+    } else {
+        let cwd = selected.unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?);
+        dunce::canonicalize(&cwd)
+            .map_err(|error| format!("cannot resolve cwd `{}`: {error}", cwd.display()))
+    }
+}
+
+async fn prepare_tui_worktree(
+    api: &Api,
+    explicit_daemon: bool,
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    if extract_session_arg(args).is_some() {
+        return Err(
+            "--worktree cannot be combined with --session or --resume; start a new isolated session instead"
+                .to_string(),
+        );
+    }
+    if let Ok(active) = api.get("/api/v1/environments/active").await
+        && active["id"].as_str().is_some_and(|id| id != "local")
+    {
+        return Err(
+            "--worktree requires the local environment; switch to local before creating an isolated worktree"
+                .to_string(),
+        );
+    }
+    let (worktree_request, _) = extract_worktree_arg(args);
+    let cwd = resolve_tui_worktree_cwd(args, explicit_daemon)?;
+    let mut body = json!({"cwd": cwd.display().to_string()});
+    if let Some(Some(name)) = worktree_request {
+        body["name"] = json!(name);
+    }
+    let created = api.post("/api/v1/worktrees", body).await?;
+    let path = created["worktree"]["path"]
+        .as_str()
+        .ok_or("daemon did not return a worktree path")?
+        .to_string();
+    let name = created["worktree"]["name"].as_str().unwrap_or("worktree");
+    let branch = created["worktree"]["branch"].as_str().unwrap_or("");
+    eprintln!("fcode: worktree {name} ({branch}) at {path}");
+    let mut forwarded = strip_cwd_args(args.to_vec());
+    forwarded.push("--cwd".to_string());
+    forwarded.push(path);
+    Ok(forwarded)
+}
+
 fn run_tui(args: Vec<String>) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let (worktree_request, args) = extract_worktree_arg(&args);
     let explicit_daemon = extract_daemon_arg(&args);
+    let has_explicit_daemon = explicit_daemon.is_some();
     let api = if let Some(explicit) = explicit_daemon {
         let api = Api::with_base(explicit.trim_end_matches('/').to_string())?;
         if !runtime.block_on(api.health()) {
@@ -343,25 +415,8 @@ fn run_tui(args: Vec<String>) -> Result<(), String> {
         runtime.block_on(ensure_daemon())?
     };
     let url = api.base.clone();
-    let args = if let Some(name) = worktree_request {
-        let cwd = extract_cwd_arg(&args)
-            .unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?);
-        let mut body = json!({"cwd": cwd.display().to_string()});
-        if let Some(name) = name {
-            body["name"] = json!(name);
-        }
-        let created = runtime.block_on(api.post("/api/v1/worktrees", body))?;
-        let path = created["worktree"]["path"]
-            .as_str()
-            .ok_or("daemon did not return a worktree path")?
-            .to_string();
-        let name = created["worktree"]["name"].as_str().unwrap_or("worktree");
-        let branch = created["worktree"]["branch"].as_str().unwrap_or("");
-        eprintln!("fcode: worktree {name} ({branch}) at {path}");
-        let mut forwarded = strip_cwd_args(args);
-        forwarded.push("--cwd".to_string());
-        forwarded.push(path);
-        forwarded
+    let args = if worktree_request.is_some() {
+        runtime.block_on(prepare_tui_worktree(&api, has_explicit_daemon, &args))?
     } else {
         args
     };
@@ -774,5 +829,73 @@ mod tests {
         );
         assert!(parse_attach_args(vec![]).is_err());
         assert!(parse_attach_args(vec!["a".to_string(), "b".to_string()]).is_err());
+    }
+
+    #[test]
+    fn tui_worktree_cwd_is_canonical_for_local_daemon_and_absolute_for_remote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = vec!["--cwd".to_string(), dir.path().display().to_string()];
+        assert_eq!(
+            resolve_tui_worktree_cwd(&args, false).expect("local cwd"),
+            dunce::canonicalize(dir.path()).expect("canonical")
+        );
+        let relative = vec!["--cwd".to_string(), ".".to_string()];
+        assert!(resolve_tui_worktree_cwd(&relative, true).is_err());
+        let absolute = vec!["--cwd".to_string(), "/srv/repo".to_string()];
+        assert_eq!(
+            resolve_tui_worktree_cwd(&absolute, true).expect("remote absolute cwd"),
+            PathBuf::from("/srv/repo")
+        );
+    }
+
+    #[tokio::test]
+    async fn tui_worktree_rejects_resume_and_remote_environment_before_posting() {
+        use std::sync::{Arc, Mutex};
+
+        let posted: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/environments/active",
+                axum::routing::get(|| async { axum::Json(json!({"id": "ssh:dev"})) }),
+            )
+            .route(
+                "/api/v1/worktrees",
+                axum::routing::post({
+                    let posted = Arc::clone(&posted);
+                    move |axum::Json(body): axum::Json<Value>| {
+                        let posted = Arc::clone(&posted);
+                        async move {
+                            posted.lock().expect("posted").push(body);
+                            axum::Json(json!({}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api = Api::with_base(base).expect("api");
+
+        let resume_args = vec![
+            "--worktree=lane".to_string(),
+            "--session".to_string(),
+            "sess-1".to_string(),
+        ];
+        let error = prepare_tui_worktree(&api, false, &resume_args)
+            .await
+            .expect_err("resume must be rejected");
+        assert!(error.contains("--worktree cannot be combined"), "{error}");
+        assert!(posted.lock().expect("posted").is_empty());
+
+        let remote_args = vec!["--worktree=lane".to_string()];
+        let error = prepare_tui_worktree(&api, false, &remote_args)
+            .await
+            .expect_err("remote environment must be rejected");
+        assert!(error.contains("requires the local environment"), "{error}");
+        assert!(posted.lock().expect("posted").is_empty());
     }
 }

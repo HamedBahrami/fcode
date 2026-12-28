@@ -12,6 +12,7 @@ struct WorktreeArgs {
     yes: bool,
     force: bool,
     output: Option<PathBuf>,
+    digest: Option<String>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<WorktreeArgs, String> {
@@ -31,6 +32,9 @@ fn parse_args(args: Vec<String>) -> Result<WorktreeArgs, String> {
             "--json" => parsed.json = true,
             "--yes" | "--approve" => parsed.yes = true,
             "--force" => parsed.force = true,
+            "--digest" => {
+                parsed.digest = Some(iter.next().ok_or("--digest requires a patch digest")?);
+            }
             "--" => {
                 parsed.positionals.extend(iter.by_ref());
                 break;
@@ -44,6 +48,9 @@ fn parse_args(args: Vec<String>) -> Result<WorktreeArgs, String> {
             other if other.starts_with("--output=") => {
                 parsed.output = Some(PathBuf::from(&other["--output=".len()..]));
             }
+            other if other.starts_with("--digest=") => {
+                parsed.digest = Some(other["--digest=".len()..].to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown worktree option `{other}`"));
             }
@@ -51,6 +58,34 @@ fn parse_args(args: Vec<String>) -> Result<WorktreeArgs, String> {
         }
     }
     Ok(parsed)
+}
+
+fn check_reviewed_digest(
+    name: &str,
+    expected: Option<&str>,
+    current_digest: &str,
+) -> Result<(), String> {
+    if let Some(expected) = expected
+        && expected != current_digest
+    {
+        return Err(format!(
+            "worktree `{name}` changed since review (expected {expected}, found {current_digest}); re-review the diff before applying"
+        ));
+    }
+    Ok(())
+}
+
+fn patch_output_bytes(diff: &Value) -> Result<Vec<u8>, String> {
+    if let Some(encoded) = diff.get("patch_base64").and_then(Value::as_str) {
+        use base64::Engine as _;
+        return base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|error| format!("invalid patch_base64 in daemon response: {error}"));
+    }
+    diff.get("patch")
+        .and_then(Value::as_str)
+        .map(|patch| patch.as_bytes().to_vec())
+        .ok_or_else(|| "daemon response does not include a patch".to_string())
 }
 
 fn resolve_cwd(cwd: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -74,6 +109,11 @@ fn print_diff(diff: &Value) {
     let branch = diff["branch"].as_str().unwrap_or("");
     let path = diff["path"].as_str().unwrap_or("");
     println!("worktree {name} · {branch} · {path}");
+    if let Some(digest) = diff["patch_digest"].as_str()
+        && !digest.is_empty()
+    {
+        println!("patch digest {digest}");
+    }
     if let Some(stat) = diff["stat"].as_str()
         && !stat.trim().is_empty()
     {
@@ -144,15 +184,16 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             } else {
                 println!("repository {}", listed["repository"].as_str().unwrap_or(""));
                 for worktree in listed["worktrees"].as_array().into_iter().flatten() {
+                    let status = match worktree["state"].as_str() {
+                        Some(state) if state != "ready" => state,
+                        _ if worktree["dirty"].as_bool().unwrap_or(false) => "dirty",
+                        _ => "clean",
+                    };
                     println!(
                         "{}  {}  {}  {}",
                         worktree["name"].as_str().unwrap_or(""),
                         worktree["branch"].as_str().unwrap_or(""),
-                        if worktree["dirty"].as_bool().unwrap_or(false) {
-                            "dirty"
-                        } else {
-                            "clean"
-                        },
+                        status,
                         worktree["path"].as_str().unwrap_or("")
                     );
                 }
@@ -225,7 +266,8 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             if command == "patch" {
                 let patch = diff["patch"].as_str().unwrap_or("");
                 if let Some(output) = parsed.output {
-                    std::fs::write(&output, patch)
+                    let bytes = patch_output_bytes(diff)?;
+                    std::fs::write(&output, bytes)
                         .map_err(|error| format!("write {}: {error}", output.display()))?;
                     println!("wrote patch from worktree {name} to {}", output.display());
                 } else {
@@ -249,14 +291,19 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             }
             let api = ensure_daemon().await?;
             let cwd_text = cwd.to_string_lossy().to_string();
+            let response = api
+                .get(&format!(
+                    "/api/v1/worktrees/{}/diff?cwd={}",
+                    urlencode(name),
+                    urlencode(&cwd_text)
+                ))
+                .await?;
+            let current_digest = response["diff"]["patch_digest"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            check_reviewed_digest(name, parsed.digest.as_deref(), &current_digest)?;
             if !parsed.yes {
-                let response = api
-                    .get(&format!(
-                        "/api/v1/worktrees/{}/diff?cwd={}",
-                        urlencode(name),
-                        urlencode(&cwd_text)
-                    ))
-                    .await?;
                 if !parsed.json {
                     print_diff(&response["diff"]);
                 }
@@ -264,10 +311,13 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
                     "refusing to apply worktree `{name}` without explicit human approval; review the diff and pass --yes"
                 ));
             }
+            if !parsed.json && parsed.digest.is_none() {
+                print_diff(&response["diff"]);
+            }
             let applied = api
                 .post(
                     &format!("/api/v1/worktrees/{}/apply", urlencode(name)),
-                    json!({"cwd": cwd_text, "approved": true}),
+                    json!({"cwd": cwd_text, "approved": true, "patch_digest": current_digest}),
                 )
                 .await?;
             if parsed.json {
@@ -308,5 +358,66 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
         other => Err(format!(
             "unknown worktree command `{other}`; expected create, list, inspect, diff, patch, apply, or remove"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn parse_args_reads_digest_and_approval_options() {
+        let parsed = parse_args(vec![
+            "lane".to_string(),
+            "--digest".to_string(),
+            "sha256:abc".to_string(),
+            "--yes".to_string(),
+            "--force".to_string(),
+            "--output=lint.patch".to_string(),
+            "--base".to_string(),
+            "HEAD~1".to_string(),
+            "--json".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(parsed.positionals, vec!["lane"]);
+        assert_eq!(parsed.digest.as_deref(), Some("sha256:abc"));
+        assert!(parsed.yes);
+        assert!(parsed.force);
+        assert!(parsed.json);
+        assert_eq!(parsed.output, Some(PathBuf::from("lint.patch")));
+        assert_eq!(parsed.base.as_deref(), Some("HEAD~1"));
+
+        let inline = parse_args(vec!["--digest=sha256:def".to_string()]).expect("inline digest");
+        assert_eq!(inline.digest.as_deref(), Some("sha256:def"));
+        assert!(parse_args(vec!["--digest".to_string()]).is_err());
+        assert!(parse_args(vec!["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn apply_digest_guard_rejects_changed_review_and_accepts_match() {
+        check_reviewed_digest("lane", None, "sha256:new").expect("no expected digest");
+        check_reviewed_digest("lane", Some("sha256:same"), "sha256:same").expect("matching");
+        let error = check_reviewed_digest("lane", Some("sha256:old"), "sha256:new")
+            .expect_err("changed digest must fail");
+        assert!(error.contains("changed since review"), "{error}");
+        assert!(error.contains("sha256:old"), "{error}");
+        assert!(error.contains("sha256:new"), "{error}");
+    }
+
+    #[test]
+    fn patch_output_uses_exact_base64_bytes_over_lossy_display_text() {
+        let raw = vec![b'c', b'a', b'f', 0xe9, b'\n'];
+        let diff = json!({
+            "patch": "caf\u{fffd}\n",
+            "patch_base64": STANDARD.encode(&raw),
+        });
+        assert_eq!(patch_output_bytes(&diff).expect("decode"), raw);
+
+        let fallback = json!({"patch": "plain\n"});
+        assert_eq!(patch_output_bytes(&fallback).expect("fallback"), b"plain\n");
+        let invalid = json!({"patch_base64": "not base64!"});
+        assert!(patch_output_bytes(&invalid).is_err());
     }
 }
