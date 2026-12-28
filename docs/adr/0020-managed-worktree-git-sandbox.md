@@ -59,3 +59,8 @@ privileges crosses the session sandbox.
   filtered files outside managed worktree review before applying.
 - The sandbox helper gains optional `--no-network` and `--rw <path>` arguments
   while preserving the existing `sandbox-exec <workspace> -- <program>` form.
+- On Windows, an explicit write ACE for an out-of-workspace `--rw` root lives
+  exactly as long as the sandbox launches that requested it: the last one to
+  exit revokes it, and a later launch must request the root again. The shared
+  profile SID therefore never carries a write grant that no running command
+  asked for.

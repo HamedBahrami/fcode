@@ -208,7 +208,10 @@ requests, so a restart cannot silently execute a privileged call.
   networking disabled (denied by Seatbelt on macOS, by the absent
   `internetClient` capability under the Windows AppContainer, and by Landlock
   network rules on Linux); the repository root and shared `.fcode-worktrees`
-  directory are the only writable roots. When the sandbox helper is unavailable
+  directory are the only writable roots. The `.fcode-worktrees` directory sits
+  outside the repository workspace, so on Windows its explicit write ACE exists
+  only while a managed command is running: the last sandbox launch that
+  requested the root revokes it. When the sandbox helper is unavailable
   the same git-native hardening still applies. Every managed invocation starts
   from a cleared environment and re-adds only safe platform variables, drops
   inherited `GIT_*` variables (so an inherited `GIT_DIR`/`GIT_INDEX_FILE` cannot
