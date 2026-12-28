@@ -927,6 +927,10 @@ impl WorktreeManager {
     ///
     /// This is for rolling back a just-created branch that has not received
     /// any commits since creation. A branch whose tip advanced is left intact.
+    /// The check and the delete are one atomic `update-ref` operation: git
+    /// removes the ref only if its stored value still matches, so a concurrent
+    /// process that advances the branch after this call started cannot have
+    /// its commit deleted.
     ///
     /// # Errors
     ///
@@ -936,18 +940,28 @@ impl WorktreeManager {
         branch: &str,
         expected_tip: &str,
     ) -> Result<bool, ToolsError> {
-        if expected_tip.is_empty() || self.branch_tip(branch)? != expected_tip {
+        if expected_tip.is_empty() {
             return Ok(false);
         }
         let output = git_command(&self.root, &self.sandbox())?
-            .args(["branch", "-D", branch])
+            .args([
+                "update-ref",
+                "-d",
+                "--no-deref",
+                &format!("refs/heads/{branch}"),
+                expected_tip,
+            ])
             .output()?;
-        if !output.status.success() {
-            return Err(ToolsError::Git(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
+        if output.status.success() {
+            return Ok(true);
         }
-        Ok(true)
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.contains("is at") && stderr.contains("but expected") {
+            // The ref moved between the caller's tip read and this delete;
+            // the whole point of the compare-and-delete is to leave it alone.
+            return Ok(false);
+        }
+        Err(ToolsError::Git(stderr))
     }
 
     fn branch_exists(&self, branch: &str) -> Result<bool, ToolsError> {
@@ -2080,6 +2094,18 @@ mod tests {
                 .expect("branch still exists"),
             git(&worktree.path, &["rev-parse", "HEAD"]).trim()
         );
+
+        // The same call with the tip the branch actually holds deletes it:
+        // the compare-and-delete only refuses when the value moved.
+        let current_tip = manager.branch_tip(&worktree.branch).expect("current tip");
+        assert!(
+            manager
+                .delete_branch_if_unchanged(&worktree.branch, &current_tip)
+                .expect("branch at the expected tip must be deleted")
+        );
+        manager
+            .branch_tip(&worktree.branch)
+            .expect_err("branch must be gone");
     }
     #[test]
     fn apply_preserves_latin1_bytes_and_digests_exact_patch_bytes() {
