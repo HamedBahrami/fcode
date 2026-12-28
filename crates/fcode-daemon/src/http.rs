@@ -611,24 +611,6 @@ async fn list_sessions(State(state): State<Arc<DaemonState>>) -> ApiResult<Value
     Ok(Json(json!({ "sessions": sessions })))
 }
 
-/// Whether a cwd is an fcode-managed isolated worktree directory.
-fn is_managed_worktree_path(path: &std::path::Path) -> bool {
-    path.parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str())
-        == Some(".fcode-worktrees")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && name.len() <= 64
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            })
-}
-
 #[utoipa::path(post, path = "/api/v1/sessions", request_body = CreateSessionBody, responses((status = 200, description = "Started")))]
 async fn create_session(
     State(state): State<Arc<DaemonState>>,
@@ -749,9 +731,7 @@ async fn create_session(
         .worktree
         .as_ref()
         .is_some_and(|selection| selection.enabled);
-    let forwarded_worktree_cwd = dunce::canonicalize(&cwd_text)
-        .ok()
-        .is_some_and(|path| is_managed_worktree_path(&path));
+    let forwarded_worktree_cwd = crate::environments::session_cwd_is_managed_worktree(&cwd_text);
     if (worktree_selected || forwarded_worktree_cwd)
         && effective_environment != crate::environments::DEFAULT_ENVIRONMENT_ID
     {
@@ -842,15 +822,17 @@ async fn create_session(
     state
         .verticals
         .set_base(session_id, system_prompt_append.clone());
-    if let Some(env_id) = environment_id.as_deref() {
-        state.environments.bind_session(session_id, env_id);
-    } else if worktree_selected || forwarded_worktree_cwd {
+    let session_local_only = worktree_selected
+        || forwarded_worktree_cwd
+        || crate::environments::session_cwd_is_managed_worktree(&started.summary.cwd);
+    if session_local_only {
         // Worktree isolation is local-only and the worktree exists solely on
-        // this filesystem: pin the session to local so switching the active
-        // environment later cannot move it onto a remote host.
-        state
-            .environments
-            .bind_session(session_id, crate::environments::DEFAULT_ENVIRONMENT_ID);
+        // this filesystem: constrain the session to local so switching the
+        // active environment, rebinding, or restarting cannot move it onto a
+        // remote host.
+        state.environments.restrict_local(session_id);
+    } else if let Some(env_id) = environment_id.as_deref() {
+        state.environments.bind_session(session_id, env_id);
     }
     let env_key = environment_id.as_deref().unwrap_or("local");
     if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
@@ -1244,10 +1226,17 @@ async fn branch_session(
     Json(body): Json<BranchBody>,
 ) -> ApiResult<Value> {
     let id = parse_session(&id)?;
+    let parent_local_only = state.session_is_local_only(id);
     let summary = state
         .engine
         .branch_session(id, body.title)
         .map_err(|e| api_error(&e))?;
+    if parent_local_only {
+        state.environments.restrict_local(summary.id);
+    } else {
+        let env_id = state.environments.for_session(id);
+        state.environments.bind_session(summary.id, &env_id);
+    }
     Ok(Json(json!({ "session": summary })))
 }
 
@@ -1368,8 +1357,12 @@ async fn handoff_session(
     state.permissions.set(child_id, mode);
     let policy = state.policies.get(parent_id);
     state.policies.set(child_id, policy);
-    let env_id = state.environments.for_session(parent_id);
-    state.environments.bind_session(child_id, &env_id);
+    if state.session_is_local_only(parent_id) {
+        state.environments.restrict_local(child_id);
+    } else {
+        let env_id = state.environments.for_session(parent_id);
+        state.environments.bind_session(child_id, &env_id);
+    }
     Ok(Json(json!({
         "parent_session_id": parent_id,
         "session": started.summary,
@@ -2062,6 +2055,180 @@ mod tests {
             "ssh:dev",
             "ordinary sessions keep following the active environment"
         );
+    }
+
+    #[tokio::test]
+    async fn worktree_session_refuses_remote_environment_rebinding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "switch-lane"},
+            })),
+        )
+        .await;
+        let id: fcode_protocol::SessionId = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("uuid");
+        let rejected = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{id}/environment"),
+            Some(json!({ "environment_id": "ssh:dev" })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+        assert!(
+            rejected["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("local")),
+            "{rejected}"
+        );
+        assert_eq!(state.environments.for_session(id), "local");
+        state.environments.set_active("ssh:dev");
+        assert_eq!(
+            state.environments.for_session(id),
+            "local",
+            "rebinding and active-environment switches must not move a worktree session"
+        );
+        let local = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{id}/environment"),
+            Some(json!({ "environment_id": "local" })),
+        )
+        .await;
+        assert_eq!(local["environment_id"], json!("local"));
+    }
+
+    #[tokio::test]
+    async fn worktree_session_constraint_survives_daemon_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let db = dir.path().join("engine.sqlite3");
+        let id = {
+            let engine =
+                SessionEngine::open(&db, Arc::new(DummyBackend)).expect("open first engine");
+            let state = Arc::new(DaemonState::new(engine));
+            let app = router(state.clone());
+            let created = call_json(
+                app,
+                "POST",
+                "/api/v1/sessions",
+                Some(json!({
+                    "cwd": repo,
+                    "model": "mock-provider/model",
+                    "worktree": {"name": "restart-lane"},
+                })),
+            )
+            .await;
+            let id: fcode_protocol::SessionId = created["session"]["id"]
+                .as_str()
+                .expect("session id")
+                .parse()
+                .expect("uuid");
+            assert_eq!(state.environments.for_session(id), "local");
+            id
+        };
+
+        let engine =
+            SessionEngine::open(&db, Arc::new(DummyBackend)).expect("reopen persisted engine");
+        let state = Arc::new(DaemonState::new(engine));
+        state.environments.set_active("ssh:dev");
+        assert_eq!(
+            state.environments.for_session(id),
+            "local",
+            "restored worktree sessions must stay local even when the active environment is remote"
+        );
+        let app = router(state.clone());
+        let rejected = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{id}/environment"),
+            Some(json!({ "environment_id": "ssh:dev" })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+        assert_eq!(state.environments.for_session(id), "local");
+    }
+
+    #[tokio::test]
+    async fn worktree_session_branch_inherits_local_only_constraint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "branch-lane"},
+            })),
+        )
+        .await;
+        let parent_id: fcode_protocol::SessionId = created["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("uuid");
+        let branched = call_json(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/sessions/{parent_id}/branch"),
+            Some(json!({})),
+        )
+        .await;
+        let child_id: fcode_protocol::SessionId = branched["session"]["id"]
+            .as_str()
+            .expect("child id")
+            .parse()
+            .expect("uuid");
+        state.environments.set_active("ssh:dev");
+        assert_eq!(
+            state.environments.for_session(child_id),
+            "local",
+            "branched worktree sessions must inherit the local-only constraint"
+        );
+        let rejected = call_json(
+            app,
+            "POST",
+            &format!("/api/v1/sessions/{child_id}/environment"),
+            Some(json!({ "environment_id": "ssh:dev" })),
+        )
+        .await;
+        assert_eq!(
+            rejected["code"],
+            json!("worktree_requires_local"),
+            "{rejected}"
+        );
+        assert_eq!(state.environments.for_session(child_id), "local");
     }
 
     #[tokio::test]
