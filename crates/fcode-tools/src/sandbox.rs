@@ -318,52 +318,74 @@ pub fn apply(policy: &SandboxPolicy) -> Result<SandboxKind, ToolsError> {
 #[cfg(target_os = "linux")]
 fn apply_landlock(policy: &SandboxPolicy) -> Result<(), ToolsError> {
     use landlock::{
-        ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetError, path_beneath_rules,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetError, path_beneath_rules,
     };
 
     let abi = ABI::V5;
-    let ruleset = Ruleset::default()
+    let fs_ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(abi))
         .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
-    let created = ruleset
-        .create()
-        .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
-    let mut created = created
-        .add_rules(path_beneath_rules(
-            [&policy.workspace],
-            AccessFs::from_all(abi),
-        ))
-        .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
-    for extra in &policy.extra_writable {
-        if !extra.exists() {
-            continue;
-        }
-        created = created
-            .add_rules(path_beneath_rules([extra], AccessFs::from_all(abi)))
-            .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+
+    // Enforce `--no-network` on Linux by additionally handling network access
+    // while adding no network rules: Landlock then denies every TCP connect and
+    // bind that is not explicitly allowed. Network is Landlock ABI 4 and the
+    // filesystem ruleset already hard-requires ABI 5, so any kernel where this
+    // sandbox can run can also restrict TCP. A kernel that cannot fails `create`
+    // and the caller then refuses to run the command unsandboxed. Handling
+    // network access changes the crate's ruleset type, so the shared
+    // create/rules/restrict body is expanded once per branch by a macro rather
+    // than merged into one differently-typed `if/else` value.
+    macro_rules! restrict_with {
+        ($ruleset:expr) => {{
+            let ruleset = $ruleset;
+            let created = ruleset
+                .create()
+                .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
+            let mut created = created
+                .add_rules(path_beneath_rules(
+                    [&policy.workspace],
+                    AccessFs::from_all(abi),
+                ))
+                .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+            for extra in &policy.extra_writable {
+                if !extra.exists() {
+                    continue;
+                }
+                created = created
+                    .add_rules(path_beneath_rules([extra], AccessFs::from_all(abi)))
+                    .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+            }
+            let created = created
+                .add_rules(path_beneath_rules(
+                    policy.read_only.iter(),
+                    AccessFs::from_read(abi),
+                ))
+                .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
+            // Git and many language toolchains open /dev/null read-write. Grant
+            // that one device path explicitly instead of widening all of /dev.
+            let created = if std::path::Path::new("/dev/null").exists() {
+                created
+                    .add_rules(path_beneath_rules(["/dev/null"], AccessFs::from_all(abi)))
+                    .map_err(|error| ToolsError::Sandbox(error.to_string()))?
+            } else {
+                created
+            };
+            created
+                .restrict_self()
+                .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
+        }};
     }
-    let created = created
-        .add_rules(path_beneath_rules(
-            policy.read_only.iter(),
-            AccessFs::from_read(abi),
-        ))
-        .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
-    // Git and many language toolchains open /dev/null read-write. Grant that
-    // one device path explicitly instead of widening all of /dev.
-    if std::path::Path::new("/dev/null").exists() {
-        let created = created
-            .add_rules(path_beneath_rules(["/dev/null"], AccessFs::from_all(abi)))
-            .map_err(|error| ToolsError::Sandbox(error.to_string()))?;
-        created
-            .restrict_self()
-            .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
-        return Ok(());
+
+    if policy.allow_network {
+        restrict_with!(fs_ruleset);
+    } else {
+        let fs_net_ruleset = fs_ruleset
+            .handle_access(AccessNet::from_all(abi))
+            .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
+        restrict_with!(fs_net_ruleset);
     }
-    created
-        .restrict_self()
-        .map_err(|error| ToolsError::SandboxUnavailable(error.to_string()))?;
     Ok(())
 }
 
@@ -380,6 +402,29 @@ pub fn landlock_supported() -> bool {
             return false;
         };
         ruleset.create().is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether a Landlock ruleset that also restricts TCP can be created (without
+/// applying it) on this kernel. This is what `--no-network` relies on for the
+/// managed git sandbox; it builds the filesystem-plus-network ruleset and drops
+/// it, so the current process is never restricted.
+#[must_use]
+pub fn landlock_network_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use landlock::{
+            ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+        };
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessFs::from_all(ABI::V5))
+            .and_then(|ruleset| ruleset.handle_access(AccessNet::from_all(ABI::V5)))
+            .is_ok_and(|ruleset| ruleset.create().is_ok())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -440,6 +485,22 @@ mod tests {
                 "missing credential deny for {expected}: {profile}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_network_is_enforceable_wherever_the_linux_sandbox_applies() {
+        // The managed git sandbox hard-requires Landlock filesystem ABI 5; on
+        // every kernel where it can run, network (ABI 4) must be enforceable too,
+        // so `--no-network` is never silently ignored. If the host has no
+        // Landlock at all, the helper refuses to run the command unsandboxed.
+        if !landlock_supported() {
+            return;
+        }
+        assert!(
+            landlock_network_supported(),
+            "a Landlock filesystem sandbox that applies must also be able to restrict TCP"
+        );
     }
 
     #[test]

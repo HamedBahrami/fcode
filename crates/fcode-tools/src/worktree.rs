@@ -172,6 +172,12 @@ pub struct WorktreeApplication {
 struct GitSandbox {
     workspace: PathBuf,
     extra_writable: Vec<PathBuf>,
+    /// Repository top-level paths to pass as `safe.directory`. Each was either
+    /// read from the operator's own global/system git configuration or verified
+    /// with the operator's own non-sandboxed git before being added, so a
+    /// managed call under a different token keeps the ownership trust the user
+    /// already granted without ever widening it to `*`.
+    safe_directories: Vec<String>,
 }
 
 /// Worktree lifecycle manager.
@@ -179,13 +185,37 @@ struct GitSandbox {
 pub struct WorktreeManager {
     root: PathBuf,
     base_dir: PathBuf,
+    /// `safe.directory` values read from the operator's own global/system git
+    /// configuration (`*` excluded), replayed verbatim so operator trusts keep
+    /// working now that managed git ignores that configuration.
+    operator_safe_directories: Vec<String>,
+    /// Whether the operator's own non-sandboxed git already accepts the
+    /// repository root. Only then does a managed call add the repository's own
+    /// paths as `safe.directory`, never widening trust to `*`.
+    root_accepted: bool,
 }
 
 impl WorktreeManager {
     fn sandbox(&self) -> GitSandbox {
+        let mut safe_directories = self.operator_safe_directories.clone();
+        if self.root_accepted {
+            push_safe_directory(&mut safe_directories, canonical_safe_directory(&self.root));
+            // Existing and freshly created linked worktrees share the
+            // repository's ownership, so their per-worktree git directories are
+            // trusted together with the root that was verified above.
+            if let Ok(entries) = std::fs::read_dir(self.root.join(".git").join("worktrees")) {
+                for entry in entries.flatten() {
+                    push_safe_directory(
+                        &mut safe_directories,
+                        canonical_safe_directory(&entry.path()),
+                    );
+                }
+            }
+        }
         GitSandbox {
             workspace: self.root.clone(),
             extra_writable: vec![self.base_dir.clone()],
+            safe_directories,
         }
     }
 
@@ -216,7 +246,14 @@ impl WorktreeManager {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(".fcode-worktrees");
-        Ok(Self { root, base_dir })
+        let operator_safe_directories = operator_safe_directories();
+        let root_accepted = own_git_accepts(&root);
+        Ok(Self {
+            root,
+            base_dir,
+            operator_safe_directories,
+            root_accepted,
+        })
     }
 
     /// Repository root.
@@ -425,6 +462,7 @@ impl WorktreeManager {
         let mut attribute_paths: Vec<&OsStr> =
             changed_paths.iter().map(OsString::as_os_str).collect();
         attribute_paths.extend(untracked.iter().map(OsString::as_os_str));
+        reject_gitlink_changes(&worktree.path, &sandbox, &base, name)?;
         reject_filtered_paths(&worktree.path, &sandbox, &attribute_paths, name)?;
         let mut changed_files: Vec<String> = changed_paths
             .iter()
@@ -440,6 +478,14 @@ impl WorktreeManager {
         ]);
         let mut stat = git_output(&worktree.path, &sandbox, &os_refs(&stat_args))?;
         let mut patch_args = vec![OsString::from("diff"), OsString::from("--binary")];
+        // Pin the a/ and b/ prefixes explicitly: a repository that sets
+        // `diff.noprefix=true` must not make the reviewed patch name bare paths,
+        // which `git apply -p1` would then strip into the wrong file even though
+        // the digest still matched the reviewed bytes.
+        patch_args.extend([
+            OsString::from("--src-prefix=a/"),
+            OsString::from("--dst-prefix=b/"),
+        ]);
         patch_args.extend(DIFF_SAFETY.iter().map(OsString::from));
         patch_args.extend([
             OsString::from("--ignore-submodules=all"),
@@ -482,6 +528,10 @@ impl WorktreeManager {
                 OsString::from("--no-index"),
                 OsString::from("--binary"),
             ];
+            file_patch_args.extend([
+                OsString::from("--src-prefix=a/"),
+                OsString::from("--dst-prefix=b/"),
+            ]);
             file_patch_args.extend(DIFF_SAFETY.iter().map(OsString::from));
             file_patch_args.extend([OsString::from("--"), OsString::from(NULL_DEV), file.clone()]);
             let file_patch = git_no_index_diff_bytes_output(
@@ -985,6 +1035,14 @@ const STATIC_GIT_CONFIG: &[(&str, &str)] = &[
 ];
 
 fn apply_managed_git_environment(command: &mut Command) {
+    // Start from an empty environment. Skipping a variable in the copy loop
+    // below does not remove it from the environment the child inherits, so a
+    // `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_CONFIG_PARAMETERS`
+    // that the daemon process happens to carry would otherwise survive into a
+    // managed call and point git at another repository or index despite `-C`.
+    // Clearing first lets the copy re-add only the safe platform variables and
+    // the managed overrides, and the managed override block then pins the rest.
+    command.env_clear();
     for (key, value) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("GIT_")
@@ -1017,8 +1075,23 @@ fn apply_managed_git_environment(command: &mut Command) {
         .env("GIT_OPTIONAL_LOCKS", "0");
 }
 
-fn add_managed_git_arguments(command: &mut Command, dynamic_overrides: &[String]) {
+fn add_managed_git_arguments(
+    command: &mut Command,
+    sandbox: &GitSandbox,
+    cwd: &Path,
+    dynamic_overrides: &[String],
+) {
     command.arg("--no-pager");
+    // Managed git ignores the user's global/system configuration, so a folder
+    // the operator trusted via `safe.directory` (or that their own git already
+    // owns and accepts) would look like "dubious ownership" to a managed call
+    // running under a different token. Re-add exactly those paths. `*` is never
+    // passed, so git's ownership check always remains in force.
+    let mut safe_directories = sandbox.safe_directories.clone();
+    push_safe_directory(&mut safe_directories, canonical_safe_directory(cwd));
+    for directory in safe_directories {
+        command.args(["-c", &format!("safe.directory={directory}")]);
+    }
     command.args(["-c", &format!("core.hooksPath={NULL_DEV}")]);
     command.args(["-c", &format!("core.attributesFile={NULL_DEV}")]);
     for (key, value) in STATIC_GIT_CONFIG {
@@ -1026,6 +1099,88 @@ fn add_managed_git_arguments(command: &mut Command, dynamic_overrides: &[String]
     }
     for override_value in dynamic_overrides {
         command.args(["-c", override_value]);
+    }
+}
+
+fn push_safe_directory(list: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !list.iter().any(|existing| existing == &candidate) {
+        list.push(candidate);
+    }
+}
+
+/// Canonical text for a `safe.directory` value. On Windows this drops the
+/// extended-length prefix so the value matches what git compares against.
+fn canonical_safe_directory(path: &Path) -> String {
+    canonical_worktree_path(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether the operator's own, non-sandboxed git already runs cleanly in `cwd`.
+/// A managed call runs git under the sandbox with the user configuration
+/// dropped, so it can only be granted a `safe.directory` for a repository the
+/// operator's own git (which reads their real global/system config) already
+/// accepts. A repository the operator has not trusted (dubious ownership)
+/// returns false and stays unusable, failing closed.
+fn own_git_accepts(cwd: &Path) -> bool {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    scrub_repository_redirect_vars(&mut command);
+    command.output().is_ok_and(|output| output.status.success())
+}
+
+/// The operator's `safe.directory` values, read from their own global and
+/// system configuration only (never the repository), with the wildcard `*`
+/// dropped so the ownership check is never fully disabled.
+fn operator_safe_directories() -> Vec<String> {
+    let mut values = Vec::new();
+    for scope in ["--global", "--system"] {
+        let mut command = Command::new("git");
+        command
+            .args(["config", scope, "--get-all", "safe.directory"])
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        scrub_repository_redirect_vars(&mut command);
+        if let Ok(output) = command.output()
+            && output.status.success()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let value = line.trim();
+                if value.is_empty() || value == "*" {
+                    continue;
+                }
+                push_safe_directory(&mut values, value.to_string());
+            }
+        }
+    }
+    values
+}
+
+/// Remove inherited variables that would point git at another repository or
+/// index, so an operator-owned read runs against the intended targets.
+fn scrub_repository_redirect_vars(command: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+    ] {
+        command.env_remove(key);
     }
 }
 
@@ -1046,7 +1201,7 @@ fn build_managed_git_command(
     } else {
         Command::new("git")
     };
-    add_managed_git_arguments(&mut command, dynamic_overrides);
+    add_managed_git_arguments(&mut command, sandbox, cwd, dynamic_overrides);
     command.arg("-C").arg(cwd);
     apply_managed_git_environment(&mut command);
     command.current_dir(&sandbox.workspace);
@@ -1203,6 +1358,93 @@ fn os_string_bytes(value: &OsStr) -> Vec<u8> {
     value.to_string_lossy().as_bytes().to_vec()
 }
 
+/// Spawn `command` and feed `input` to its stdin on a helper thread while this
+/// thread drains stdout/stderr. Writing all input first and only then waiting
+/// would deadlock once git fills the output pipe: git blocks writing its
+/// results, this process blocks writing input, and neither side drains the
+/// other. Used by the attribute probe and patch application, which can carry
+/// many paths or a large patch.
+fn run_git_with_stdin(mut command: Command, input: &[u8]) -> Result<Output, ToolsError> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ToolsError::Git("failed to open git stdin".to_string()))?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        let result = stdin.write_all(&input);
+        drop(stdin);
+        result
+    });
+    let output = child.wait_with_output()?;
+    writer
+        .join()
+        .map_err(|_| ToolsError::Git("git input writer panicked".to_string()))??;
+    Ok(output)
+}
+
+/// A newly added or changed submodule gitlink (mode 160000) is hidden by the
+/// `--ignore-submodules=all` used for patch generation, so `git apply` would
+/// silently omit it while ordinary files still applied: the reviewed patch
+/// would not be the patch actually applied. Detect a gitlink whose pointer
+/// changes (or that is added or deleted) by entry mode and refuse the patch
+/// instead of shipping an incomplete one.
+fn reject_gitlink_changes(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    base: &str,
+    name: &str,
+) -> Result<(), ToolsError> {
+    for staged in [false, true] {
+        // The managed defaults set `diff.ignoreSubmodules=all`, which also hides
+        // gitlink pointer changes from `--raw`. Re-enable submodule visibility
+        // for this mode-detection probe only: a later `-c` (added here, after
+        // `-C`) overrides the earlier static one, and `-c` is a global option
+        // so it must precede the `diff` subcommand.
+        let mut args: Vec<&OsStr> = vec![
+            OsStr::new("-c"),
+            OsStr::new("diff.ignoreSubmodules=none"),
+            OsStr::new("diff"),
+            OsStr::new("--raw"),
+            OsStr::new("-z"),
+        ];
+        if staged {
+            args.push(OsStr::new("--cached"));
+        }
+        args.push(OsStr::new(base));
+        // `--raw` reports entry modes without recursing into submodules and
+        // without running any external diff or textconv driver, so this probe
+        // stays inside the managed git guarantees.
+        let raw = git_bytes_output(cwd, sandbox, &args)?;
+        for record in raw
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| record.starts_with(b":"))
+        {
+            let header = String::from_utf8_lossy(record);
+            let Some(header) = header.strip_prefix(':') else {
+                continue;
+            };
+            let mut fields = header.split(' ');
+            let old_mode = fields.next().unwrap_or("");
+            let new_mode = fields.next().unwrap_or("");
+            let old_sha = fields.next().unwrap_or("");
+            let new_sha = fields.next().unwrap_or("");
+            let touches_gitlink = old_mode == "160000" || new_mode == "160000";
+            if touches_gitlink && old_sha != new_sha {
+                return Err(ToolsError::Git(format!(
+                    "refusing worktree `{name}` patch: a submodule (gitlink) pointer changed; managed worktree patches do not support submodules"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reject_filtered_paths(
     cwd: &Path,
     sandbox: &GitSandbox,
@@ -1213,19 +1455,13 @@ fn reject_filtered_paths(
         return Ok(());
     }
     let mut command = git_command(cwd, sandbox)?;
-    command
-        .args(["check-attr", "-z", "--stdin", "filter"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for path in paths {
-            stdin.write_all(&os_string_bytes(path))?;
-            stdin.write_all(&[0])?;
-        }
+    command.args(["check-attr", "-z", "--stdin", "filter"]);
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend(os_string_bytes(path));
+        input.push(0);
     }
-    let output = child.wait_with_output()?;
+    let output = run_git_with_stdin(command, &input)?;
     if !output.status.success() {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1262,16 +1498,8 @@ fn git_apply_sandboxed(
     if check_only {
         command.arg("--check");
     }
-    command
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(patch)?;
-    }
-    let output = child.wait_with_output()?;
+    command.arg("-");
+    let output = run_git_with_stdin(command, patch)?;
     if !output.status.success() {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1285,6 +1513,7 @@ fn git_apply(root: &Path, patch: &[u8], check_only: bool) -> Result<(), ToolsErr
     let sandbox = GitSandbox {
         workspace: root.to_path_buf(),
         extra_writable: Vec::new(),
+        safe_directories: Vec::new(),
     };
     git_apply_sandboxed(root, &sandbox, patch, check_only)
 }
@@ -2479,5 +2708,99 @@ mod tests {
             .expect("create must not run hooks");
         assert!(!marker.exists());
         assert!(worktree.path.exists());
+    }
+
+    #[test]
+    fn managed_git_command_carries_no_wildcard_safe_directory() {
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        let manager = WorktreeManager::open(&root).expect("manager");
+        let command = git_command(&root, &manager.sandbox()).expect("git command");
+        let rendered = format!("{command:?}");
+        // Managed git ignores the operator's global config, so it replays their
+        // own safe.directory plus the verified repository root, but never `*`.
+        assert!(rendered.contains("safe.directory="), "{rendered}");
+        assert!(!rendered.contains("safe.directory=*"), "{rendered}");
+    }
+
+    #[test]
+    fn diff_prefixes_defeat_repository_diff_noprefix() {
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        std::fs::create_dir(root.join("dir")).expect("dir");
+        std::fs::write(root.join("dir/f"), "base\n").expect("dir/f");
+        std::fs::write(root.join("f"), "base\n").expect("f");
+        git(&root, &["add", "dir/f", "f"]);
+        git(&root, &["commit", "-q", "-m", "base files"]);
+        let manager = WorktreeManager::open(&root).expect("manager");
+        let worktree = manager.create("lane", "HEAD").expect("create");
+        // A hostile repository sets diff.noprefix=true so an unprefixed patch
+        // would let `git apply -p1` strip `dir/` and write the wrong file.
+        git(&worktree.path, &["config", "diff.noprefix", "true"]);
+        std::fs::write(worktree.path.join("dir/f"), "base\nnew\n").expect("edit dir/f");
+        let diff = manager.diff("lane").expect("diff");
+        manager
+            .apply(
+                "lane",
+                WorktreeApproval {
+                    approved: true,
+                    patch_digest: Some(&diff.patch_digest),
+                },
+            )
+            .expect("apply");
+        assert_eq!(
+            std::fs::read_to_string(root.join("dir/f")).expect("read dir/f"),
+            "base\nnew\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("f")).expect("read f"),
+            "base\n",
+            "unprefixed patch must not have retargeted the reviewed file"
+        );
+    }
+
+    #[test]
+    fn diff_rejects_new_submodule_gitlink() {
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        let manager = WorktreeManager::open(&root).expect("manager");
+        let worktree = manager.create("lane", "HEAD").expect("create");
+        std::fs::write(worktree.path.join("README.md"), "hello\nupdated\n").expect("file edit");
+        git(
+            &worktree.path,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,gitsub",
+            ],
+        );
+        let error = manager
+            .diff("lane")
+            .expect_err("a new gitlink must fail instead of being silently omitted");
+        let text = error.to_string();
+        assert!(
+            text.contains("submodule") || text.contains("gitlink"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn attribute_query_drains_stdin_without_deadlock() {
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        let manager = WorktreeManager::open(&root).expect("manager");
+        let sandbox = manager.sandbox();
+        let mut command = git_command(&root, &sandbox).expect("git command");
+        command.args(["check-attr", "-z", "--stdin", "filter"]);
+        let mut input = Vec::new();
+        // Far more than a pipe buffer of paths: a serial write-then-wait would
+        // block here once git's own output fills its stdout pipe.
+        for index in 0..40_000 {
+            input.extend_from_slice(format!("deep/path/file-{index}.txt").as_bytes());
+            input.push(0);
+        }
+        let output = run_git_with_stdin(command, &input).expect("no deadlock");
+        assert!(output.status.success());
     }
 }

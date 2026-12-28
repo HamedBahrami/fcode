@@ -17,20 +17,34 @@ privileges crosses the session sandbox.
 ## Decision
 
 1. **OS sandbox for managed git.** Every managed git invocation runs through
-   `fcode-daemon sandbox-exec` with network disabled. `SandboxPolicy` supports
-   additional scoped writable roots so the repository root and the managed
-   `.fcode-worktrees` directory are writable while writes elsewhere (including
-   marker files outside the workspace) are denied by Landlock, Seatbelt, or
-   AppContainer. When the helper is unavailable, git-native hardening is still
-   applied.
-2. **Git-native command suppression.** Managed invocations clear inherited
-   `GIT_*` variables, ignore system/global configuration and attributes, disable
-   hooks, fsmonitor, pager, editor, ssh/gpg programs, credential helpers,
-   aliases, submodule recursion and lazy fetch, and pass
-   `--no-ext-diff --no-textconv --no-color --no-renames`. Filter, merge, diff,
-   credential, alias, gpg, and submodule command definitions discovered in
-   repository, included, and worktree configuration are overridden on the same
-   command line, closing the check/use gap for those overrides.
+   `fcode-daemon sandbox-exec` with network disabled: denied by Seatbelt on
+   macOS, by the absent `internetClient` capability under the Windows
+   AppContainer, and by Landlock network rules on Linux. A kernel that cannot
+   enforce the sandbox fails the call instead of running it unsandboxed.
+   `SandboxPolicy` supports additional scoped writable roots so the repository
+   root and the managed `.fcode-worktrees` directory are writable while writes
+   elsewhere (including marker files outside the workspace) are denied by
+   Landlock, Seatbelt, or AppContainer. When the helper is unavailable,
+   git-native hardening is still applied.
+2. **Git-native command suppression.** Managed invocations start from a cleared
+   environment (so an inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+   or `GIT_CONFIG_PARAMETERS` cannot redirect a managed call) and re-add only
+   safe platform variables, ignore system/global configuration and attributes,
+   disable hooks, fsmonitor, pager, editor, ssh/gpg programs, credential
+   helpers, aliases, submodule recursion and lazy fetch, and pass
+   `--no-ext-diff --no-textconv --no-color --no-renames`. Patch generation
+   pins `--src-prefix=a/ --dst-prefix=b/` so a repository `diff.noprefix`
+   cannot retarget the reviewed patch, and a changed submodule (gitlink)
+   pointer is refused rather than silently dropped by `--ignore-submodules=all`.
+   Filter, merge, diff, credential, alias, gpg, and submodule command
+   definitions discovered in repository, included, and worktree configuration
+   are overridden on the same command line, closing the check/use gap for those
+   overrides. Because the operator's own configuration is ignored, each managed
+   call re-adds exactly the operator's `safe.directory` values (read from their
+   global/system configuration, never from the repository) plus the repository
+   root and its linked-worktree git directories, each path only after the
+   operator's own git accepts it. The wildcard `*` is never passed, so git's
+   ownership check stays in force while trusted folders keep working.
 3. **Filtered files fail closed.** Patch generation inspects changed and
    untracked paths with `git check-attr`; a path that requires a filter (such as
    Git LFS) is refused with a clear error instead of producing an unfiltered or
