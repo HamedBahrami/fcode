@@ -77,6 +77,9 @@ pub struct Worktree {
     pub branch: String,
     /// Whether the worktree is on a detached `HEAD`.
     pub detached: bool,
+    /// Full commit id `HEAD` resolved to when this entry was listed, or empty
+    /// when the enumeration could not determine it.
+    pub head: String,
 }
 
 /// Inspection result for one managed worktree.
@@ -301,6 +304,7 @@ impl WorktreeManager {
             path,
             branch,
             detached: false,
+            head: String::new(),
         })
     }
 
@@ -310,7 +314,39 @@ impl WorktreeManager {
     ///
     /// Returns [`ToolsError::Git`] when git fails.
     pub fn list(&self) -> Result<Vec<Worktree>, ToolsError> {
-        let output = git_command(&self.root, &self.sandbox())?
+        let overrides = self.discover_overrides()?;
+        self.list_with(&overrides)
+    }
+
+    /// List every managed worktree together with its inspection, sharing one
+    /// configuration probe across the whole enumeration.
+    ///
+    /// Every managed git invocation must carry the overrides that neutralize
+    /// repository-defined filters, aliases and helpers, and computing them is
+    /// itself one git invocation. Listing N worktrees one call at a time
+    /// would re-read the same repository configuration 2N+ times; the
+    /// repository configuration is the same for every worktree of one
+    /// repository, so this probe runs once and each entry's `HEAD` comes from
+    /// the porcelain enumeration instead of a second read-only call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolsError::Git`] when the probe or the enumeration fails.
+    pub fn list_inspected(&self) -> Result<Vec<WorktreeInspection>, ToolsError> {
+        let overrides = self.discover_overrides()?;
+        let listed = self.list_with(&overrides)?;
+        Ok(listed
+            .iter()
+            .map(|worktree| self.inspect_entry_with(worktree, &overrides))
+            .collect())
+    }
+
+    fn discover_overrides(&self) -> Result<Vec<String>, ToolsError> {
+        discover_repo_command_overrides(&self.root, &self.sandbox())
+    }
+
+    fn list_with(&self, overrides: &[String]) -> Result<Vec<Worktree>, ToolsError> {
+        let output = git_command_with(&self.root, &self.sandbox(), overrides)?
             .args(["worktree", "list", "--porcelain"])
             .output()?;
         if !output.status.success() {
@@ -322,6 +358,7 @@ impl WorktreeManager {
         let mut worktrees = Vec::new();
         let mut path = None;
         let mut branch = None;
+        let mut head = None;
         let mut detached = false;
         for line in text.lines().chain(std::iter::once("")) {
             if line.is_empty() {
@@ -334,15 +371,21 @@ impl WorktreeManager {
                             path: resolved_path,
                             branch: branch.take().unwrap_or_default(),
                             detached,
+                            head: head.take().unwrap_or_default(),
                         });
                     }
                 }
                 branch = None;
+                head = None;
                 detached = false;
                 continue;
             }
             if let Some(value) = line.strip_prefix("worktree ") {
                 path = Some(value.to_string());
+            } else if let Some(value) = line.strip_prefix("HEAD ")
+                && !value.trim().is_empty()
+            {
+                head = Some(value.trim().to_string());
             } else if let Some(value) = line.strip_prefix("branch ") {
                 // Strip exactly one `refs/heads/` prefix. A branch whose short
                 // name itself starts with `refs/heads/` must stay distinct.
@@ -358,17 +401,24 @@ impl WorktreeManager {
         }
         // A pruned stale worktree leaves its `fcode/<name>` branch behind.
         // Keep it visible as a stale managed entry so it can still be removed.
-        let branches = git_output(
+        // The same call carries each branch tip, so a stale entry gets its
+        // head without another read-only invocation.
+        let branches = git_output_with(
             &self.root,
             &self.sandbox(),
+            overrides,
             &[
                 OsStr::new("for-each-ref"),
-                OsStr::new("--format=%(refname:short)"),
+                OsStr::new("--format=%(refname:short) %(objectname)"),
                 OsStr::new("refs/heads/fcode/"),
             ],
         )
         .unwrap_or_default();
-        for branch in branches.lines() {
+        for line in branches.lines() {
+            let (branch, tip) = match line.split_once(' ') {
+                Some((branch, tip)) => (branch, tip.trim().to_string()),
+                None => continue,
+            };
             let Some(name) = branch.strip_prefix("fcode/") else {
                 continue;
             };
@@ -386,6 +436,7 @@ impl WorktreeManager {
                 path,
                 branch: branch.to_string(),
                 detached: false,
+                head: tip,
             });
         }
         Ok(worktrees)
@@ -624,20 +675,42 @@ impl WorktreeManager {
     /// Missing paths are reported as stale and git failures as unreadable
     /// instead of failing the caller, so a listing stays complete.
     pub fn inspect_entry(&self, worktree: &Worktree) -> WorktreeInspection {
-        let base = |state: WorktreeState, error: Option<String>| WorktreeInspection {
-            name: worktree.name.clone(),
-            path: worktree.path.clone(),
-            branch: worktree.branch.clone(),
-            detached: worktree.detached,
-            state,
-            error,
-            dirty: false,
-            staged: false,
-            unstaged: false,
-            untracked: false,
-            changed_files: Vec::new(),
-            head: String::new(),
+        // The stale check runs before the probe: a hand-deleted worktree has
+        // no repository to probe, and its state is Stale, not Unreadable.
+        if std::fs::symlink_metadata(&worktree.path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return inspection_base(
+                worktree,
+                WorktreeState::Stale,
+                Some(format!(
+                    "worktree path `{}` does not exist",
+                    worktree.path.display()
+                )),
+            );
+        }
+        // A standalone inspection probes this path's configuration freshly so
+        // a repository configuration change between two calls is always seen.
+        let overrides = match discover_repo_command_overrides(&worktree.path, &self.sandbox()) {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                return inspection_base(
+                    worktree,
+                    WorktreeState::Unreadable,
+                    Some(error.to_string()),
+                );
+            }
         };
+        self.inspect_entry_with(worktree, &overrides)
+    }
+
+    /// Shared body of [`Self::inspect_entry`] and [`Self::list_inspected`].
+    /// `overrides` come from a configuration probe the caller reused across
+    /// the enumeration so listing N worktrees reads the shared repository
+    /// configuration once instead of once per entry.
+    fn inspect_entry_with(&self, worktree: &Worktree, overrides: &[String]) -> WorktreeInspection {
+        let base =
+            |state: WorktreeState, error: Option<String>| inspection_base(worktree, state, error);
         if std::fs::symlink_metadata(&worktree.path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
@@ -649,9 +722,10 @@ impl WorktreeManager {
                 )),
             );
         }
-        let status = match git_output(
+        let status = match git_output_with(
             &worktree.path,
             &self.sandbox(),
+            overrides,
             &[
                 OsStr::new("status"),
                 OsStr::new("--porcelain=v1"),
@@ -690,17 +764,25 @@ impl WorktreeManager {
                 changed_files.push(path);
             }
         }
-        let head = git_output(
-            &worktree.path,
-            &self.sandbox(),
-            &[
-                OsStr::new("rev-parse"),
-                OsStr::new("--short"),
-                OsStr::new("HEAD"),
-            ],
-        )
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
+        // Listed entries already carry the commit `HEAD` resolved to, from
+        // the same porcelain enumeration; only an entry built outside the
+        // listing needs a read of its own.
+        let head = if worktree.head.is_empty() {
+            git_output_with(
+                &worktree.path,
+                &self.sandbox(),
+                overrides,
+                &[
+                    OsStr::new("rev-parse"),
+                    OsStr::new("--short"),
+                    OsStr::new("HEAD"),
+                ],
+            )
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default()
+        } else {
+            short_commit_prefix(&worktree.head)
+        };
         let state = if worktree.detached {
             WorktreeState::Detached
         } else {
@@ -1316,7 +1398,45 @@ fn discover_repo_command_overrides(
 
 fn git_command(cwd: &Path, sandbox: &GitSandbox) -> Result<Command, ToolsError> {
     let overrides = discover_repo_command_overrides(cwd, sandbox)?;
-    build_managed_git_command(cwd, sandbox, &overrides, true)
+    git_command_with(cwd, sandbox, &overrides)
+}
+
+/// Build a managed git command from overrides the caller already probed, so a
+/// multi-call operation reads the repository configuration once (see
+/// [`WorktreeManager::list_inspected`]).
+fn git_command_with(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    overrides: &[String],
+) -> Result<Command, ToolsError> {
+    build_managed_git_command(cwd, sandbox, overrides, true)
+}
+
+fn short_commit_prefix(commit: &str) -> String {
+    commit.chars().take(7).collect()
+}
+
+/// Neutral inspection shell for a listed entry whose state is known without
+/// reading the worktree (missing path, failed probe).
+fn inspection_base(
+    worktree: &Worktree,
+    state: WorktreeState,
+    error: Option<String>,
+) -> WorktreeInspection {
+    WorktreeInspection {
+        name: worktree.name.clone(),
+        path: worktree.path.clone(),
+        branch: worktree.branch.clone(),
+        detached: worktree.detached,
+        state,
+        error,
+        dirty: false,
+        staged: false,
+        unstaged: false,
+        untracked: false,
+        changed_files: Vec::new(),
+        head: String::new(),
+    }
 }
 
 fn git_bytes_output(
@@ -1324,7 +1444,19 @@ fn git_bytes_output(
     sandbox: &GitSandbox,
     args: &[&OsStr],
 ) -> Result<Output, ToolsError> {
-    let output = git_command(cwd, sandbox)?.args(args).output()?;
+    let overrides = discover_repo_command_overrides(cwd, sandbox)?;
+    git_bytes_output_with(cwd, sandbox, &overrides, args)
+}
+
+fn git_bytes_output_with(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    overrides: &[String],
+    args: &[&OsStr],
+) -> Result<Output, ToolsError> {
+    let output = git_command_with(cwd, sandbox, overrides)?
+        .args(args)
+        .output()?;
     if !output.status.success() {
         return Err(ToolsError::Git(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1334,7 +1466,20 @@ fn git_bytes_output(
 }
 
 fn git_output(cwd: &Path, sandbox: &GitSandbox, args: &[&OsStr]) -> Result<String, ToolsError> {
-    Ok(String::from_utf8_lossy(&git_bytes_output(cwd, sandbox, args)?.stdout).into_owned())
+    let overrides = discover_repo_command_overrides(cwd, sandbox)?;
+    git_output_with(cwd, sandbox, &overrides, args)
+}
+
+fn git_output_with(
+    cwd: &Path,
+    sandbox: &GitSandbox,
+    overrides: &[String],
+    args: &[&OsStr],
+) -> Result<String, ToolsError> {
+    Ok(
+        String::from_utf8_lossy(&git_bytes_output_with(cwd, sandbox, overrides, args)?.stdout)
+            .into_owned(),
+    )
 }
 
 /// `git diff --no-index` returns status 1 for differences, but also for access
@@ -2106,6 +2251,44 @@ mod tests {
         manager
             .branch_tip(&worktree.branch)
             .expect_err("branch must be gone");
+    }
+
+    #[test]
+    fn list_inspected_reports_heads_from_the_enumeration() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        let branch_wt = manager.create("headed", "HEAD").expect("create");
+        let detached_wt = manager.create("detached", "HEAD").expect("create");
+        git(&detached_wt.path, &["checkout", "-q", "--detach"]);
+
+        let listed = manager.list().expect("list");
+        for entry in &listed {
+            // The porcelain enumeration carries a full object id for every
+            // live worktree, so no separate read of each worktree is needed.
+            assert_eq!(
+                entry.head.chars().count(),
+                40,
+                "listed entry `{}` must carry the full head",
+                entry.name
+            );
+        }
+
+        let inspections = manager.list_inspected().expect("list inspected");
+        for worktree in [&branch_wt, &detached_wt] {
+            let entry = listed
+                .iter()
+                .find(|entry| entry.path == worktree.path)
+                .expect("listed");
+            let inspection = inspections
+                .iter()
+                .find(|inspection| inspection.path == worktree.path)
+                .expect("inspection");
+            let expected = git(&worktree.path, &["rev-parse", "--short", "HEAD"])
+                .trim()
+                .to_string();
+            assert_eq!(inspection.head, expected, "head of `{}`", entry.name);
+            assert_eq!(inspection.detached, entry.detached);
+        }
     }
     #[test]
     fn apply_preserves_latin1_bytes_and_digests_exact_patch_bytes() {

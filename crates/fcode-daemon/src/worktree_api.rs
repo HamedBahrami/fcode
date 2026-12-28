@@ -344,11 +344,10 @@ async fn list_worktrees(
 ) -> ApiResult<Value> {
     let cwd = resolve_cwd(query.cwd)?;
     let manager = open_manager(&cwd)?;
-    let listed = manager.list().map_err(|error| tools_error(&error))?;
-    let worktrees = listed
-        .into_iter()
-        .map(|worktree| inspection_json(&manager.inspect_entry(&worktree)))
-        .collect::<Vec<_>>();
+    let listed = manager
+        .list_inspected()
+        .map_err(|error| tools_error(&error))?;
+    let worktrees = listed.iter().map(inspection_json).collect::<Vec<_>>();
     Ok(Json(json!({
         "repository": manager.root(),
         "worktrees": worktrees,
