@@ -82,7 +82,7 @@ fn check_reviewed_digest(
 /// the user's approval. The check runs before the daemon is contacted, with
 /// identical behavior in text and JSON modes.
 fn check_approval_digest(yes: bool, digest: Option<&str>) -> Result<(), String> {
-    if yes && digest.is_none() {
+    if yes && digest.map(str::trim).is_none_or(str::is_empty) {
         return Err(
             "--yes must name the reviewed patch: pass --digest <patch digest> reported by `fcode worktree diff`"
                 .to_string(),
@@ -359,9 +359,6 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
                     "refusing to apply worktree `{name}` without explicit human approval; review the diff and pass --digest <patch digest> --yes"
                 ));
             }
-            if !parsed.json && parsed.digest.is_none() {
-                print_diff(&response["diff"]);
-            }
             let applied = api
                 .post(
                     &format!("/api/v1/worktrees/{}/apply", urlencode(name)),
@@ -497,6 +494,24 @@ mod tests {
                 "--yes".to_string(),
                 "--json".to_string(),
             ],
+            vec!["lane".to_string(), "--approve".to_string()],
+            vec![
+                "lane".to_string(),
+                "--approve".to_string(),
+                "--json".to_string(),
+            ],
+            vec![
+                "lane".to_string(),
+                "--yes".to_string(),
+                "--digest=".to_string(),
+            ],
+            vec![
+                "lane".to_string(),
+                "--yes".to_string(),
+                "--digest".to_string(),
+                "   ".to_string(),
+                "--json".to_string(),
+            ],
         ] {
             let parsed = parse_args(args).expect("parse");
             let error = check_approval_digest(parsed.yes, parsed.digest.as_deref())
@@ -505,6 +520,28 @@ mod tests {
         }
         check_approval_digest(false, None).expect("review flow without --yes");
         check_approval_digest(true, Some("sha256:reviewed")).expect("bound approval");
+    }
+
+    #[test]
+    fn apply_stale_reviewed_digest_is_rejected_in_text_and_json_modes() {
+        for mode in [None, Some("--json")] {
+            let mut args = vec![
+                "lane".to_string(),
+                "--yes".to_string(),
+                "--digest".to_string(),
+                "sha256:old".to_string(),
+            ];
+            if let Some(flag) = mode {
+                args.push(flag.to_string());
+            }
+            let parsed = parse_args(args).expect("parse");
+            check_approval_digest(parsed.yes, parsed.digest.as_deref()).expect("digest present");
+            let error = check_reviewed_digest("lane", parsed.digest.as_deref(), "sha256:new")
+                .expect_err("stale digest must be refused before apply");
+            assert!(error.contains("changed since review"), "{error}");
+            assert!(error.contains("sha256:old"), "{error}");
+            assert!(error.contains("sha256:new"), "{error}");
+        }
     }
 
     #[test]
