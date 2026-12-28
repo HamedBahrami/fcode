@@ -18,6 +18,12 @@ fn git(cwd: &Path, args: &[&str]) {
         .arg("-C")
         .arg(cwd)
         .args(args)
+        // Never depend on the machine's global identity: the commit in this
+        // test must succeed on a host with no user/system git configuration.
+        .env("GIT_AUTHOR_NAME", "fcode")
+        .env("GIT_AUTHOR_EMAIL", "fcode@example.test")
+        .env("GIT_COMMITTER_NAME", "fcode")
+        .env("GIT_COMMITTER_EMAIL", "fcode@example.test")
         .output()
         .expect("git");
     assert!(
