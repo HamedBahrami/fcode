@@ -3868,4 +3868,64 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         assert!(glob_match(&long, "some/path", true, true));
         assert!(!glob_match("a*b", "ac", true, false));
     }
+
+    #[test]
+    fn hard_denies_keep_a_managed_worktree_lane_open_and_its_git_file_closed() {
+        use crate::WorktreeManager;
+
+        let parent = tempfile::tempdir().expect("parent");
+        let repo = parent.path().join("main-repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "fcode")
+                .env("GIT_AUTHOR_EMAIL", "fcode@example.test")
+                .env("GIT_COMMITTER_NAME", "fcode")
+                .env("GIT_COMMITTER_EMAIL", "fcode@example.test")
+                .stdin(std::process::Stdio::null())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "seed\n").expect("seed");
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        let manager = WorktreeManager::open(&repo).expect("manager");
+        let lane = manager.create("lane", "HEAD").expect("managed lane");
+        std::fs::write(lane.path.join("lane.txt"), "lane work\n").expect("lane file");
+
+        // The dispatcher gives a worktree session a policy rooted at the lane
+        // path and authorizes candidates joined onto that root. The shared
+        // base directory is spelled `.fcode-worktrees`, so the `.fcode` hard
+        // deny must not swallow the session by prefix, and lane files stay
+        // readable and writable.
+        let policy = Policy::new(&lane.path).expect("lane policy");
+        policy
+            .authorize_path(lane.path.join("lane.txt"), Access::Read)
+            .expect("lane file readable");
+        policy
+            .authorize_path(lane.path.join("new-file.txt"), Access::Write)
+            .expect("lane file writable");
+        policy
+            .authorize_path(lane.path.join("lane.txt"), Access::Write)
+            .expect("lane file writable for edits");
+
+        // The linked worktree's `.git` file points at the real gitdir, so it
+        // is exactly as protected as a `.git` directory, for reading as well
+        // as writing.
+        for access in [Access::Read, Access::Write] {
+            let error = policy
+                .authorize_path(lane.path.join(".git"), access)
+                .expect_err(".git pointer must stay denied");
+            assert!(
+                matches!(error, ToolsError::PolicyDenied(ref message) if message.contains("protected")),
+                ".git denial must come from the hard deny set, got {error:?}"
+            );
+        }
+    }
 }
