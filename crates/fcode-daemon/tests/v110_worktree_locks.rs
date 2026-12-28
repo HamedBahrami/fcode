@@ -375,13 +375,18 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
     let hook = repo.join(".git").join("hooks").join("pre-commit");
     let started_marker = repo.join(".hook-started");
     let done_marker = repo.join(".hook-done");
+    let release_marker = repo.join(".hook-release");
     let shell_path = |path: &Path| path.display().to_string().replace('\\', "/");
+    // The hook blocks until the test releases it, so the git commit cannot
+    // finish before the kill: no timing race on the queueing assertions. The
+    // bounded wait also frees an orphaned hook if the test fails midway.
     std::fs::write(
         &hook,
         format!(
-            "#!/bin/sh\necho started > \"{}\"\nsleep 2\necho done > \"{}\"\nexit 1\n",
+            "#!/bin/sh\necho started > \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 150 ]; do sleep 0.2; i=$((i+1)); done\necho done > \"{}\"\nexit 1\n",
             shell_path(&started_marker),
-            shell_path(&done_marker)
+            shell_path(&release_marker),
+            shell_path(&done_marker),
         ),
     )
     .expect("hook");
@@ -457,27 +462,45 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let (status, locks) = http_json(
-        &client,
-        "GET",
-        &format!("{}/api/v1/workspace-locks", daemon.base),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{locks}");
-    let lock_entry = locks["locks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|entry| entry["locked"] == json!(true))
-        .expect("workspace lock should be held");
-    assert_eq!(lock_entry["holder"], json!(session_a.to_string()));
-    assert!(
-        lock_entry["waiters"]
+    // Queueing is asynchronous: poll until the daemon reports the queue
+    // instead of guessing with a fixed sleep.
+    let mut queued = false;
+    let mut locks = Value::Null;
+    for _ in 0..100 {
+        let (status, candidate) = http_json(
+            &client,
+            "GET",
+            &format!("{}/api/v1/workspace-locks", daemon.base),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{candidate}");
+        let held_by_a = candidate["locks"]
             .as_array()
-            .is_some_and(|waiters| waiters.contains(&json!(session_b.to_string()))),
-        "second session should queue on the workspace lock: {locks}"
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry["locked"] == json!(true) && entry["holder"] == json!(session_a.to_string())
+            });
+        let b_waits = candidate["locks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry["waiters"]
+                    .as_array()
+                    .is_some_and(|waiters| waiters.contains(&json!(session_b.to_string())))
+            });
+        if held_by_a && b_waits {
+            queued = true;
+            locks = candidate;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        queued,
+        "second session should queue on the workspace lock held by the first: {locks}"
     );
     assert!(
         !repo.join("shared.txt").exists(),
@@ -485,6 +508,7 @@ async fn concurrent_sessions_sigkill_recovery_leaves_no_stale_locks_and_intact_w
     );
 
     daemon.kill();
+    std::fs::write(&release_marker, "release\n").expect("release hook");
     for _ in 0..80 {
         if repo.join(".hook-done").exists() {
             break;

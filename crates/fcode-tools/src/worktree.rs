@@ -19,7 +19,15 @@ use crate::error::ToolsError;
 
 /// Builtin diff drivers only: never execute `diff.external` or `diff.*.textconv`
 /// commands from repository configuration when building a reviewable patch.
-const DIFF_SAFETY: &[&str] = &["--no-ext-diff", "--no-textconv", "--no-color"];
+/// Rename detection is off so every new path in the patch carries its own
+/// `new file mode` header: a metadata-only rename patch would otherwise hide
+/// a symlink or submodule entry from the patch validator.
+const DIFF_SAFETY: &[&str] = &[
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+];
 
 #[cfg(windows)]
 const NULL_DEV: &str = "NUL";
@@ -918,7 +926,11 @@ fn git_no_index_diff_output(cwd: &Path, args: &[&OsStr]) -> Result<String, Tools
 
 fn git_apply(root: &Path, patch: &[u8], check_only: bool) -> Result<(), ToolsError> {
     let mut command = git_command(root);
-    command.args(["apply"]);
+    // `--whitespace=nowarn` disables the `apply.whitespace` configuration so
+    // git applies exactly the reviewed bytes instead of "fixing" whitespace.
+    // `--whitespace=nowarn` disables the `apply.whitespace` configuration so
+    // git applies exactly the reviewed bytes instead of "fixing" whitespace.
+    command.args(["apply", "--whitespace=nowarn"]);
     if check_only {
         command.arg("--check");
     }
@@ -1808,6 +1820,62 @@ mod tests {
         let gitlink = b"diff --git a/sub b/sub\nnew file mode 160000\nindex 0000000..1111111\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit 1111111111111111111111111111111111111111\n";
         let error = reject_unsafe_patch_entries(gitlink, "lane").expect_err("gitlink refused");
         assert!(error.to_string().contains("160000"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_renamed_tracked_symlink() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        std::os::unix::fs::symlink("target.txt", manager.root().join("link.txt"))
+            .expect("base symlink");
+        git(manager.root(), &["add", "link.txt"]);
+        git(manager.root(), &["commit", "-q", "-m", "tracked symlink"]);
+        let worktree = manager.create("renamed-link", "HEAD").expect("create");
+        git(&worktree.path, &["mv", "link.txt", "moved-link.txt"]);
+
+        let diff = manager.diff("renamed-link").expect("diff");
+        assert!(
+            diff.patch.contains("new file mode 120000"),
+            "rename detection must not hide the symlink mode: {}",
+            diff.patch
+        );
+        let error = manager
+            .apply(
+                "renamed-link",
+                WorktreeApproval {
+                    approved: true,
+                    patch_digest: Some(&diff.patch_digest),
+                },
+            )
+            .expect_err("symlink rename must be refused");
+        assert!(error.to_string().contains("120000"), "{error}");
+        assert!(!manager.root().join("moved-link.txt").exists());
+    }
+
+    #[test]
+    fn apply_preserves_trailing_whitespace_under_apply_whitespace_fix() {
+        let dir = repo();
+        let manager = WorktreeManager::open(dir.path().join("main-repo")).expect("manager");
+        git(manager.root(), &["config", "apply.whitespace", "fix"]);
+        let worktree = manager.create("space", "HEAD").expect("create");
+        std::fs::write(worktree.path.join("padded.txt"), b"trailing \n").expect("write");
+
+        let diff = manager.diff("space").expect("diff");
+        manager
+            .apply(
+                "space",
+                WorktreeApproval {
+                    approved: true,
+                    patch_digest: Some(&diff.patch_digest),
+                },
+            )
+            .expect("apply exact bytes");
+        assert_eq!(
+            std::fs::read(manager.root().join("padded.txt")).expect("read padded"),
+            b"trailing \n",
+            "apply must keep exactly the reviewed bytes regardless of apply.whitespace"
+        );
     }
 
     #[test]

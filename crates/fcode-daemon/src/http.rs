@@ -740,9 +740,10 @@ async fn create_session(
     // `worktree` selection, so guard both explicit isolation requests and
     // worktree paths against the effective (session or active) environment.
     let active_environment = state.environments.active();
+    // An explicit `environment_id` overrides the active environment, `local`
+    // included: session binding below honors the explicit id the same way.
     let effective_environment = environment_id
         .as_deref()
-        .filter(|id| *id != crate::environments::DEFAULT_ENVIRONMENT_ID)
         .unwrap_or(active_environment.as_str());
     let worktree_selected = body
         .worktree
@@ -843,6 +844,13 @@ async fn create_session(
         .set_base(session_id, system_prompt_append.clone());
     if let Some(env_id) = environment_id.as_deref() {
         state.environments.bind_session(session_id, env_id);
+    } else if worktree_selected || forwarded_worktree_cwd {
+        // Worktree isolation is local-only and the worktree exists solely on
+        // this filesystem: pin the session to local so switching the active
+        // environment later cannot move it onto a remote host.
+        state
+            .environments
+            .bind_session(session_id, crate::environments::DEFAULT_ENVIRONMENT_ID);
     }
     let env_key = environment_id.as_deref().unwrap_or("local");
     if let Ok(scope) = crate::dispatcher::workspace_scope(env_key, &started.summary.cwd) {
@@ -1976,6 +1984,84 @@ mod tests {
         )
         .await;
         assert!(created["session"]["id"].is_string(), "{created}");
+    }
+
+    #[tokio::test]
+    async fn worktree_sessions_honor_explicit_local_and_stay_pinned_across_switches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("main-repo");
+        init_git_repo(&repo);
+        let engine = SessionEngine::open(dir.path().join("engine.sqlite3"), Arc::new(DummyBackend))
+            .expect("open engine");
+        let state = Arc::new(DaemonState::new(engine));
+
+        // With an active remote environment, an explicitly requested `local`
+        // environment is an override and must not be refused by the guard.
+        state.environments.set_active("ssh:dev");
+        let app = router(state.clone());
+        let created = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "environment_id": "local",
+                "worktree": {"name": "override-lane"},
+            })),
+        )
+        .await;
+        assert!(created["session"]["id"].is_string(), "{created}");
+        assert_eq!(created["worktree"]["name"], json!("override-lane"));
+
+        // With the environment omitted, a worktree session is pinned to local
+        // so a later active-environment switch cannot move it to a remote.
+        state.environments.set_active("local");
+        let pinned = call_json(
+            app.clone(),
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+                "worktree": {"name": "pinned-lane"},
+            })),
+        )
+        .await;
+        assert!(pinned["session"]["id"].is_string(), "{pinned}");
+        let plain = call_json(
+            app,
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({
+                "cwd": repo,
+                "model": "mock-provider/model",
+            })),
+        )
+        .await;
+        assert!(plain["session"]["id"].is_string(), "{plain}");
+
+        state.environments.set_active("ssh:dev");
+        let pinned_id: fcode_protocol::SessionId = pinned["session"]["id"]
+            .as_str()
+            .expect("pinned id")
+            .parse()
+            .expect("pinned uuid");
+        let plain_id: fcode_protocol::SessionId = plain["session"]["id"]
+            .as_str()
+            .expect("plain id")
+            .parse()
+            .expect("plain uuid");
+        assert_eq!(
+            state.environments.for_session(pinned_id),
+            "local",
+            "worktree sessions must stay on the local environment"
+        );
+        assert_eq!(
+            state.environments.for_session(plain_id),
+            "ssh:dev",
+            "ordinary sessions keep following the active environment"
+        );
     }
 
     #[tokio::test]

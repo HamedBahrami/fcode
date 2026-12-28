@@ -155,12 +155,15 @@ fcode worktree remove <name> [--force] [--cwd PATH]
   the root `HEAD` and the worktree `HEAD`, `diff` fails with a clear error
   instead of guessing a base. Untracked embedded repositories and directory
   symlinks are skipped and listed, never passed to `git diff --no-index`.
-- `patch --output` writes the exact decoded patch bytes.
+  Rename detection is off, so every new path carries its own `new file mode`
+  header and no symlink or submodule can enter the patch as a rename.
+- `patch` writes the exact decoded patch bytes to stdout, or to `--output FILE`.
 - `apply` requires explicit approval and the reviewed digest, recomputes the
   diff, refuses patches changed since review, refuses conflict patches without
   partial application, and refuses patches that create symlinks (`120000`) or
-  submodules (`160000`). It applies to the main workspace without committing or
-  merging.
+  submodules (`160000`). It applies with `--whitespace=nowarn` so
+  `apply.whitespace` configuration cannot rewrite reviewed content. It applies
+  to the main workspace without committing or merging.
 
 HTTP endpoints mirror the CLI: `GET`/`POST /api/v1/worktrees`,
 `GET`/`DELETE /api/v1/worktrees/{name}`, `GET /api/v1/worktrees/{name}/diff`

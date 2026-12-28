@@ -199,7 +199,9 @@ requests, so a restart cannot silently execute a privileged call.
 ### Worktree isolation and patch application
 
 - Session worktree isolation (`--worktree` and `POST /api/v1/sessions` with a
-  `worktree` selection) is local-only; remote environments are rejected.
+  `worktree` selection) is local-only; remote environments are rejected, and a
+  worktree session is bound to the local environment so switching the active
+  environment later cannot move it onto a remote host.
   Worktrees live under the shared sibling directory
   `<repo-parent>/.fcode-worktrees/<name>` on branch `fcode/<name>`.
 - Managed git commands disable repository hooks (`core.hooksPath` points at the
@@ -210,12 +212,15 @@ requests, so a restart cannot silently execute a privileged call.
   git configuration; treat untrusted repositories accordingly.
 - Review output exposes lossy `patch` text for display plus `patch_base64` with
   the exact bytes. `patch_digest` is the SHA-256 of the exact bytes; apply and
-  `worktree patch --output` use those exact bytes, so non-UTF-8 content and
-  paths survive unchanged.
+  `worktree patch` (stdout or `--output`) use those exact bytes, so non-UTF-8
+  content and paths survive unchanged. Apply runs with `--whitespace=nowarn` so
+  `apply.whitespace` configuration cannot rewrite reviewed content.
 - Applying requires explicit human approval bound to the reviewed digest; a
   digest mismatch, a conflicting root workspace, or a missing merge base fails
-  without partial application. Patches that create a symlink (`120000`) or
-  submodule (`160000`) entry are refused, and untracked non-file entries
+  without partial application. Patch generation disables rename detection, so
+  every new path carries its own mode header and no symlink or submodule can
+  slip in as a metadata-only rename. Patches that create a symlink (`120000`)
+  or submodule (`160000`) entry are refused, and untracked non-file entries
   (embedded repositories, directory symlinks) are skipped and reported in
   `skipped_untracked`. Apply never commits or merges.
 - Listing reports each entry with a state (`ready`, `detached`, `stale`, or

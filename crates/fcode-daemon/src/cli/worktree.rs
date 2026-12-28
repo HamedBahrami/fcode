@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Furkan Köykıran
 
 use super::*;
+use std::io::Write as _;
 
 #[derive(Debug, Default)]
 struct WorktreeArgs {
@@ -132,6 +133,36 @@ fn print_diff(diff: &Value) {
     } else {
         println!("no changes");
     }
+    for entry in skipped_untracked_entries(diff) {
+        println!("excluded from patch (not a regular file): {entry}");
+    }
+}
+
+/// Untracked entries the daemon excluded from the patch because they are not
+/// regular files (embedded repositories, directory symlinks). The review must
+/// never hide them behind an empty patch.
+fn skipped_untracked_entries(diff: &Value) -> Vec<String> {
+    diff["skipped_untracked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Lifecycle-aware status label: stale, detached, or unreadable worktrees are
+/// not established clean by `dirty=false`, so the state wins.
+fn inspection_status(worktree: &Value) -> String {
+    let state = worktree["state"].as_str().unwrap_or("ready");
+    if state != "ready" {
+        return state.to_string();
+    }
+    if worktree["dirty"].as_bool().unwrap_or(false) {
+        "dirty".to_string()
+    } else {
+        "clean".to_string()
+    }
 }
 
 pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
@@ -219,7 +250,6 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             if parsed.json {
                 print_json(&inspected)?;
             } else if let Some(worktree) = inspected.get("worktree") {
-                let dirty = worktree["dirty"].as_bool().unwrap_or(false);
                 println!(
                     "worktree {} · {} · {}",
                     worktree["name"].as_str().unwrap_or(""),
@@ -228,12 +258,15 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
                 );
                 println!(
                     "status {} · head {} · staged {} · unstaged {} · untracked {}",
-                    if dirty { "dirty" } else { "clean" },
+                    inspection_status(worktree),
                     worktree["head"].as_str().unwrap_or(""),
                     worktree["staged"].as_bool().unwrap_or(false),
                     worktree["unstaged"].as_bool().unwrap_or(false),
                     worktree["untracked"].as_bool().unwrap_or(false)
                 );
+                if let Some(error) = worktree["error"].as_str().filter(|error| !error.is_empty()) {
+                    println!("error {error}");
+                }
                 for file in worktree["changed_files"].as_array().into_iter().flatten() {
                     if let Some(file) = file.as_str() {
                         println!("  {file}");
@@ -264,17 +297,16 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             }
             let diff = &response["diff"];
             if command == "patch" {
-                let patch = diff["patch"].as_str().unwrap_or("");
                 if let Some(output) = parsed.output {
                     let bytes = patch_output_bytes(diff)?;
                     std::fs::write(&output, bytes)
                         .map_err(|error| format!("write {}: {error}", output.display()))?;
                     println!("wrote patch from worktree {name} to {}", output.display());
                 } else {
-                    print!("{patch}");
-                    if !patch.ends_with('\n') {
-                        println!();
-                    }
+                    let bytes = patch_output_bytes(diff)?;
+                    std::io::stdout()
+                        .write_all(&bytes)
+                        .map_err(|error| format!("write patch to stdout: {error}"))?;
                 }
             } else {
                 print_diff(diff);
@@ -366,6 +398,40 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn diff_review_lists_entries_excluded_from_patch() {
+        let diff = json!({"patch": "", "skipped_untracked": ["embedded", "dirlink"]});
+        assert_eq!(
+            skipped_untracked_entries(&diff),
+            vec!["embedded".to_string(), "dirlink".to_string()]
+        );
+        assert!(skipped_untracked_entries(&json!({"patch": ""})).is_empty());
+    }
+
+    #[test]
+    fn inspection_status_never_labels_uninspectable_worktrees_clean() {
+        assert_eq!(
+            inspection_status(&json!({"state": "stale", "dirty": false})),
+            "stale"
+        );
+        assert_eq!(
+            inspection_status(&json!({"state": "unreadable", "dirty": false})),
+            "unreadable"
+        );
+        assert_eq!(
+            inspection_status(&json!({"state": "detached", "dirty": false})),
+            "detached"
+        );
+        assert_eq!(
+            inspection_status(&json!({"state": "ready", "dirty": false})),
+            "clean"
+        );
+        assert_eq!(
+            inspection_status(&json!({"state": "ready", "dirty": true})),
+            "dirty"
+        );
+    }
 
     #[test]
     fn parse_args_reads_digest_and_approval_options() {
