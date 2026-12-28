@@ -166,6 +166,24 @@ fn skipped_untracked_entries(diff: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Notices for excluded entries in `patch` output. `patch` writes only the raw
+/// patch bytes (to stdout or `--output`), so the `print_diff` notice is not
+/// shown there; an export whose changes were all non-regular files would look
+/// complete otherwise. Notices go to stderr so a patch piped to `git apply`
+/// stays byte-exact.
+fn skipped_untracked_notices(diff: &Value) -> Vec<String> {
+    skipped_untracked_entries(diff)
+        .into_iter()
+        .map(|entry| format!("warning: excluded from patch (not a regular file): {entry}"))
+        .collect()
+}
+
+fn warn_skipped_untracked(diff: &Value) {
+    for notice in skipped_untracked_notices(diff) {
+        eprintln!("{notice}");
+    }
+}
+
 /// Lifecycle-aware status label: stale, detached, or unreadable worktrees are
 /// not established clean by `dirty=false`, so the state wins.
 fn inspection_status(worktree: &Value) -> String {
@@ -312,6 +330,7 @@ pub(super) async fn cmd_worktree(args: Vec<String>) -> Result<(), String> {
             }
             let diff = &response["diff"];
             if command == "patch" {
+                warn_skipped_untracked(diff);
                 if let Some(output) = parsed.output {
                     let bytes = patch_output_bytes(diff)?;
                     std::fs::write(&output, bytes)
@@ -420,6 +439,17 @@ mod tests {
             vec!["embedded".to_string(), "dirlink".to_string()]
         );
         assert!(skipped_untracked_entries(&json!({"patch": ""})).is_empty());
+    }
+
+    #[test]
+    fn patch_export_notices_every_excluded_entry() {
+        let diff = json!({"patch": "", "skipped_untracked": ["embedded", "dirlink"]});
+        let notices = skipped_untracked_notices(&diff);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].starts_with("warning:"), "{}", notices[0]);
+        assert!(notices[0].contains("embedded"), "{}", notices[0]);
+        assert!(notices[1].contains("dirlink"), "{}", notices[1]);
+        assert!(skipped_untracked_notices(&json!({"patch": ""})).is_empty());
     }
 
     #[test]
