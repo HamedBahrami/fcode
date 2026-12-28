@@ -602,8 +602,17 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
 
     let llm_url = spawn_fake_llm().await;
     let mut daemon = DaemonProcess::spawn(root.path(), &llm_url);
+    // Sized to measurements, not guessed. An exec-counting harness measured
+    // one worktree list request at 15 process spawns before the enumeration
+    // fix (9 direct git plus 6 sandbox helpers for the two worktrees listed
+    // here) and 8 after it (4 plus 4), with the per-entry configuration
+    // re-probes removed. Windows CI spent over 10 seconds on the 15-spawn
+    // shape, which timed the request out; at that per-process cost the
+    // 8-spawn shape needs roughly 6 seconds. 30 seconds leaves more than
+    // four times of headroom for slower runners while still failing on a
+    // genuine hang.
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .expect("client");
     daemon.wait_health(&client, "initial daemon startup").await;
