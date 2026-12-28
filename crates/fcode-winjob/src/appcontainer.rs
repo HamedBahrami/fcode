@@ -98,7 +98,7 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_EXECUTE,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -108,13 +108,15 @@ mod imp {
         CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ReleaseMutex,
-        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, Sleep, UpdateProcThreadAttribute,
         WaitForSingleObject,
     };
 
     const SE_GROUP_ENABLED_ATTRIBUTE: u32 = 0x0000_0004;
     const INTERNET_CLIENT_CAPABILITY: &str = "S-1-15-3-1";
     const DACL_MUTEX_NAME: &str = r"Local\fcode-appcontainer-dacl";
+    /// `DELETE` access mask used for exclusive lock probes.
+    const DELETE_ACCESS: u32 = 0x0001_0000;
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -316,6 +318,227 @@ mod imp {
             LocalFree(entries.cast::<std::ffi::c_void>());
         }
         found
+    }
+
+    /// Owns a Win32 handle and closes it on drop.
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: handle was created by this process and is not used after drop.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Path of the usage lock file protecting one extra writable root's grant.
+    ///
+    /// The file lives in the user's temp directory (shared by every sandbox
+    /// helper process of this user) and is named by a hash of the profile and
+    /// the canonical root, so concurrent launches of the same root agree on
+    /// one lock regardless of which process started first.
+    fn extra_root_lock_path(profile: &str, root: &Path) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(profile.as_bytes());
+        hasher.update(root.as_os_str().to_string_lossy().as_bytes());
+        std::env::temp_dir().join(format!("fcode-acl-{:x}.lock", hasher.finalize()))
+    }
+
+    /// Opens the lock file as an active user (shared) or as the exclusive
+    /// revoker. An active user shares read/write but not delete, so an
+    /// exclusive probe requesting `DELETE` fails while any launch is still
+    /// running, and launches fail (and retry) while the revoker holds the
+    /// file. `None` reports a sharing violation.
+    fn open_root_lock(path: &Path, exclusive: bool) -> Option<OwnedHandle> {
+        let path_w = wide(&clean_path(path));
+        let (access, share) = if exclusive {
+            (DELETE_ACCESS, 0u32)
+        } else {
+            (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        };
+        // SAFETY: NUL-terminated path; no security attributes; plain open.
+        let handle = unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                access,
+                share,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(OwnedHandle(handle))
+    }
+
+    /// Remove every explicit ACE in `path`'s DACL that grants to `sid`.
+    ///
+    /// Used when the last concurrent user of an extra writable root exits:
+    /// the profile SID is reused by later launches of the same workspace, so
+    /// a leftover write grant would silently give those launches access to a
+    /// root they did not request.
+    fn revoke_grants(path: &Path, sid: PSID) -> io::Result<()> {
+        let _guard = DaclUpdateGuard::acquire()?;
+        let path_w = wide(&clean_path(path));
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid path and out pointers; returned descriptor freed below.
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut old_dacl,
+                std::ptr::null_mut(),
+                &mut security_descriptor,
+            )
+        };
+        if error != 0 {
+            return Err(io::Error::other(format!(
+                "GetNamedSecurityInfoW {} failed: {error}",
+                path.display()
+            )));
+        }
+        if old_dacl.is_null() {
+            // A NULL DACL grants full access to everyone; it was not created
+            // by this crate and removing grants from it is meaningless.
+            // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+            unsafe {
+                LocalFree(security_descriptor.cast::<std::ffi::c_void>());
+            }
+            return Ok(());
+        }
+        let control = DaclControl::read(security_descriptor);
+        let mut count = 0u32;
+        let mut entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+        // SAFETY: old_dacl points into the security descriptor, which is
+        // freed only after this call; the returned buffer is freed below.
+        let read = unsafe { GetExplicitEntriesFromAclW(old_dacl, &mut count, &mut entries) };
+        // SAFETY: descriptor allocated by GetNamedSecurityInfoW; the DACL
+        // pointer into it is no longer used after the read above.
+        unsafe {
+            LocalFree(security_descriptor.cast::<std::ffi::c_void>());
+        }
+        if read != 0 || entries.is_null() {
+            return Err(io::Error::other(format!(
+                "GetExplicitEntriesFromAclW {} failed: {read}",
+                path.display()
+            )));
+        }
+        let control = control.ok_or_else(|| {
+            io::Error::other(format!(
+                "GetSecurityDescriptorControl {} failed",
+                path.display()
+            ))
+        })?;
+        let mut keep: Vec<EXPLICIT_ACCESS_W> = Vec::with_capacity(count as usize);
+        let mut removed = 0usize;
+        for index in 0..count {
+            // SAFETY: index is bounded by the entry count returned with the buffer.
+            let entry = unsafe { &*entries.add(index as usize) };
+            let is_grant_to_sid = entry.grfAccessMode == GRANT_ACCESS
+                && entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
+                && !entry.Trustee.ptstrName.is_null()
+                // SAFETY: both pointers reference valid SID values.
+                && unsafe { EqualSid(entry.Trustee.ptstrName.cast::<std::ffi::c_void>(), sid) } != 0;
+            if is_grant_to_sid {
+                removed += 1;
+            } else {
+                // The trustee pointers reference the buffer below; the copy is
+                // consumed by SetEntriesInAclW before that buffer is freed.
+                keep.push(*entry);
+            }
+        }
+        if removed == 0 {
+            // SAFETY: entries allocated by GetExplicitEntriesFromAclW.
+            unsafe {
+                LocalFree(entries.cast::<std::ffi::c_void>());
+            }
+            return Ok(());
+        }
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: keep entries are valid for the call; NULL base rebuilds the
+        // DACL from the kept entries alone; out pointer valid; buffer freed next.
+        let merge = unsafe {
+            SetEntriesInAclW(
+                keep.len() as u32,
+                if keep.is_empty() {
+                    std::ptr::null()
+                } else {
+                    keep.as_ptr()
+                },
+                std::ptr::null(),
+                &mut new_dacl,
+            )
+        };
+        // SAFETY: entries allocated by GetExplicitEntriesFromAclW.
+        unsafe {
+            LocalFree(entries.cast::<std::ffi::c_void>());
+        }
+        if merge != 0 {
+            return Err(io::Error::other(format!(
+                "SetEntriesInAclW {} failed: {merge}",
+                path.display()
+            )));
+        }
+        // SAFETY: valid path and new DACL; owner/group/SACL omitted.
+        let set_error = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                control.security_information(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: pointer allocated by SetEntriesInAclW.
+        unsafe {
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl.cast::<std::ffi::c_void>());
+            }
+        }
+        if set_error != 0 {
+            return Err(io::Error::other(format!(
+                "SetNamedSecurityInfoW {} failed: {set_error}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Revokes the write grant for one extra writable root when the last
+    /// concurrent sandbox user of that root finishes.
+    struct ExtraRootGrant {
+        root: PathBuf,
+        lock_path: PathBuf,
+        sid: PSID,
+    }
+
+    impl Drop for ExtraRootGrant {
+        fn drop(&mut self) {
+            // The caller's active-user handles were closed first (they are
+            // declared later and therefore dropped earlier). An exclusive
+            // open only succeeds when no other launch is using this root.
+            let Some(exclusive) = open_root_lock(&self.lock_path, true) else {
+                return;
+            };
+            if let Err(error) = revoke_grants(&self.root, self.sid) {
+                // The next launch re-grants the access; the window stays open
+                // but the command that should have failed loudly still ran.
+                eprintln!(
+                    "fcode-winjob: failed to revoke sandbox grant for {}: {error}",
+                    self.root.display()
+                );
+            }
+            drop(exclusive);
+        }
     }
 
     fn self_relative_dacl_descriptor(new_dacl: *mut ACL, control: DaclControl) -> Option<Vec<u8>> {
@@ -962,19 +1185,62 @@ mod imp {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             true,
         )?;
+        // Declared before `extra_active_locks`: locals drop in reverse order,
+        // so every user lock closes before the first grant guard attempts the
+        // exclusive probe that decides whether to revoke.
+        let mut extra_grants: Vec<ExtraRootGrant> = Vec::new();
+        let mut extra_active_locks: Vec<OwnedHandle> = Vec::new();
         for extra in extra_writable {
             if !extra.exists() {
                 continue;
             }
             let extra = std::fs::canonicalize(extra)?;
-            grant_ancestor_traverse(&extra, sid.0);
-            grant_access(
-                &extra,
-                sid.0,
-                FILE_ALL_ACCESS,
-                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                true,
-            )?;
+            if extra.starts_with(&workspace) {
+                // Inside the workspace the child already has full access
+                // through the inherited workspace grant; an explicit ACE (and
+                // its later revocation) would be pure overhead.
+                continue;
+            }
+            let lock_path = extra_root_lock_path(&profile_name, &extra);
+            // Register as an active user of this root before granting, so a
+            // finishing launch's revocation cannot slip between this grant
+            // and this launch's first file open. A failed open means another
+            // process is mid-revocation; retry briefly, then fail closed.
+            let mut active = None;
+            for _ in 0..40 {
+                if let Some(handle) = open_root_lock(&lock_path, false) {
+                    active = Some(handle);
+                    break;
+                }
+                // SAFETY: Sleep(25) just yields; no invariants involved.
+                unsafe { Sleep(25) };
+            }
+            let Some(active) = active else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "another sandbox launch is still finishing its grant cleanup for {}; retry the command",
+                        extra.display()
+                    ),
+                ));
+            };
+            let grant = {
+                grant_ancestor_traverse(&extra, sid.0);
+                grant_access(
+                    &extra,
+                    sid.0,
+                    FILE_ALL_ACCESS,
+                    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                    true,
+                )
+            };
+            extra_active_locks.push(active);
+            grant?;
+            extra_grants.push(ExtraRootGrant {
+                root: extra,
+                lock_path,
+                sid: sid.0,
+            });
         }
         grant_access(
             &program_path,
@@ -1178,5 +1444,65 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         Ok(exit_code as i32)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::appcontainer::SandboxRequest;
+
+        #[test]
+        fn extra_writable_grant_is_revoked_after_the_child_exits() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let workspace = dir.path().join("workspace");
+            let temp = dir.path().join("temp");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            std::fs::create_dir_all(&outside).expect("outside");
+            let during = outside.join("during.txt");
+            let after = outside.join("after.txt");
+            let again = outside.join("again.txt");
+            // PowerShell with a single-quoted literal path: cmd.exe cannot
+            // carry quoted paths through the CreateProcessW argument escaping
+            // (it does not understand backslash-escaped quotes).
+            let write =
+                |path: &Path| format!("Set-Content -LiteralPath '{}' -Value fcode", path.display());
+            let run_write = |extra: &[PathBuf], path: &Path| -> io::Result<i32> {
+                run(SandboxRequest {
+                    program: "powershell.exe",
+                    args: &[
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        write(path),
+                    ],
+                    workspace: &workspace,
+                    extra_writable: extra,
+                    cwd: &workspace,
+                    temp_dir: &temp,
+                    read_only: &[],
+                    allow_network: false,
+                    extra_env: &[],
+                })
+            };
+
+            // While the root is an explicit extra root of the launch, writes
+            // in it succeed.
+            let code = run_write(std::slice::from_ref(&outside), &during).expect("granted run");
+            assert_eq!(code, 0, "a granted extra root must be writable");
+            assert!(during.exists());
+
+            // A later launch of the same workspace (same profile SID) that
+            // omits the root cannot write there: the grant was revoked when
+            // the previous launch exited.
+            let code = run_write(&[], &after).expect("denied run");
+            assert_ne!(code, 0, "an unrequested extra root must not stay open");
+            assert!(!after.exists());
+
+            // Requesting the root again re-grants it for that launch.
+            let code = run_write(std::slice::from_ref(&outside), &again).expect("re-granted run");
+            assert_eq!(code, 0, "an extra root must be grantable again");
+            assert!(again.exists());
+        }
     }
 }

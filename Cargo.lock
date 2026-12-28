@@ -1042,6 +1042,7 @@ version = "1.0.10"
 dependencies = [
  "rustix",
  "sha2 0.10.9",
+ "tempfile",
  "windows-sys 0.101.0",
 ]
 
