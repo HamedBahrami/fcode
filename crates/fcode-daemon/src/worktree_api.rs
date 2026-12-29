@@ -143,6 +143,7 @@ pub fn tools_error(error: &ToolsError) -> (StatusCode, Json<ApiError>) {
         ToolsError::WorktreeNotFound(_) => (StatusCode::NOT_FOUND, "worktree_not_found"),
         ToolsError::WorktreeConflict(_) => (StatusCode::CONFLICT, "worktree_conflict"),
         ToolsError::WorktreeDirty(_, _) => (StatusCode::CONFLICT, "worktree_dirty"),
+        ToolsError::WorktreeIgnored(_, _) => (StatusCode::CONFLICT, "worktree_ignored"),
         ToolsError::WorktreeUnreadable(_) => (StatusCode::CONFLICT, "worktree_unreadable"),
         ToolsError::WorktreeDetachedUnreachable(_, _) => {
             (StatusCode::CONFLICT, "worktree_detached_unreachable")
@@ -315,6 +316,17 @@ pub(crate) fn cleanup_created(
             "worktree `{}` has uncommitted changes: {}; keeping it for review",
             worktree.name,
             inspection.changed_files.join(", ")
+        ));
+    }
+    // Gitignored local files never appear in the dirty check but removal
+    // would still delete them; keep the worktree for review instead.
+    if let Ok(ignored) = manager.ignored_paths(&worktree.name)
+        && !ignored.is_empty()
+    {
+        return Err(format!(
+            "worktree `{}` contains gitignored local files: {}; keeping it for review",
+            worktree.name,
+            ignored.join(", ")
         ));
     }
     if let Err(error) = manager.remove(&worktree.name, false) {

@@ -76,6 +76,14 @@ pub enum ToolsError {
         "worktree `{0}` has uncommitted changes: {1}; review, commit, or pass force to discard them"
     )]
     WorktreeDirty(String, String),
+    /// The worktree holds gitignored local files that removal would delete.
+    /// Gitignored files are invisible to `git status`, so `git worktree
+    /// remove` without `--force` deletes them silently; an explicit force is
+    /// required instead.
+    #[error(
+        "worktree `{0}` contains gitignored local files: {1}; they are not part of any commit, review them or pass force to discard them"
+    )]
+    WorktreeIgnored(String, String),
     /// The managed worktree exists but its state cannot be read.
     #[error("worktree `{0}` is unreadable; pass force to remove it after checking its contents")]
     WorktreeUnreadable(String),

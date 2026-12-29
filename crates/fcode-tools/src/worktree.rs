@@ -181,6 +181,12 @@ struct GitSandbox {
     /// managed call under a different token keeps the ownership trust the user
     /// already granted without ever widening it to `*`.
     safe_directories: Vec<String>,
+    /// Resolved sandbox helper, probed once per manager. Without a helper the
+    /// managed calls run as plain unsandboxed git, and repository-configured
+    /// programs are then contained by nothing but the `-c` overrides, so they
+    /// must be re-derived from the configuration the executed call will read
+    /// instead of reusing a probe from earlier in the operation.
+    helper: Option<PathBuf>,
 }
 
 /// Worktree lifecycle manager.
@@ -196,6 +202,8 @@ pub struct WorktreeManager {
     /// repository root. Only then does a managed call add the repository's own
     /// paths as `safe.directory`, never widening trust to `*`.
     root_accepted: bool,
+    /// Resolved sandbox helper (see `GitSandbox::helper`), probed once.
+    helper: Option<PathBuf>,
 }
 
 impl WorktreeManager {
@@ -219,6 +227,7 @@ impl WorktreeManager {
             workspace: self.root.clone(),
             extra_writable: vec![self.base_dir.clone()],
             safe_directories,
+            helper: self.helper.clone(),
         }
     }
 
@@ -256,6 +265,7 @@ impl WorktreeManager {
             base_dir,
             operator_safe_directories,
             root_accepted,
+            helper: sandbox_helper(),
         })
     }
 
@@ -887,6 +897,25 @@ impl WorktreeManager {
             }
             _ => {}
         }
+        // Gitignored local files are invisible to the dirty check above, and
+        // `git worktree remove` without `--force` deletes them silently even
+        // though no commit ever contained them. Requiring force for them is
+        // what makes "removal guards uncommitted work" true in full.
+        if !force && inspection.state != WorktreeState::Stale {
+            let ignored = self.ignored_paths_at(&worktree.path)?;
+            if !ignored.is_empty() {
+                let mut listed = ignored
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if ignored.len() > 8 {
+                    listed.push_str(&format!(", +{} more", ignored.len() - 8));
+                }
+                return Err(ToolsError::WorktreeIgnored(name.to_string(), listed));
+            }
+        }
         if inspection.state == WorktreeState::Detached
             && !force
             && let Some(head) = self.unreachable_detached_head(&worktree)?
@@ -950,6 +979,38 @@ impl WorktreeManager {
             }
         }
         Ok(())
+    }
+
+    /// Gitignored paths inside a managed worktree: the local files that
+    /// `git status` hides and that an unforced `git worktree remove` would
+    /// delete without a trace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolsError::WorktreeNotFound`] when the name is not managed
+    /// and [`ToolsError::Git`] when the status probe fails.
+    pub fn ignored_paths(&self, name: &str) -> Result<Vec<String>, ToolsError> {
+        let worktree = self.find_managed(name)?;
+        self.ignored_paths_at(&worktree.path)
+    }
+
+    fn ignored_paths_at(&self, path: &Path) -> Result<Vec<String>, ToolsError> {
+        let output = git_output(
+            path,
+            &self.sandbox(),
+            &[
+                OsStr::new("status"),
+                OsStr::new("--porcelain=v1"),
+                OsStr::new("--ignored=matching"),
+                OsStr::new("--untracked-files=all"),
+                OsStr::new("--ignore-submodules=all"),
+            ],
+        )?;
+        Ok(output
+            .lines()
+            .filter_map(|line| line.strip_prefix("!! "))
+            .map(|path| path.trim_matches('"').to_string())
+            .collect())
     }
 
     /// Detached `HEAD` commit id when it is contained in no branch or tag.
@@ -1177,14 +1238,79 @@ fn add_managed_git_arguments(
     cwd: &Path,
     dynamic_overrides: &[String],
 ) {
+    add_managed_git_arguments_with(
+        command,
+        sandbox,
+        cwd,
+        dynamic_overrides,
+        current_user_owns(cwd),
+    );
+}
+
+/// Whether the operator's own git accepts `cwd` on ownership alone: git
+/// accepts a directory owned by the caller and rejects everything else
+/// unless the operator listed it in `safe.directory` (those entries are
+/// passed separately from `sandbox.safe_directories`). A managed call under
+/// the AppContainer token cannot tell ownership from its own token, so only
+/// this check — made outside the sandbox — decides whether the invocation
+/// directory may be re-added as `safe.directory`. A directory the operator
+/// does not own and has not verified stays unusable, failing closed.
+fn current_user_owns(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::OnceLock;
+        // The crate forbids `unsafe`, so the current uid is learned the same
+        // way git will apply it: a file created by this process is owned by
+        // this process's uid. Creation failure yields no oracle, and no
+        // oracle means no invocation directory is ever trusted.
+        static SELF_UID: OnceLock<Option<u32>> = OnceLock::new();
+        let self_uid = *SELF_UID.get_or_init(|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            let probe = std::env::temp_dir()
+                .join(format!("fcode-self-owner-{}-{nonce:x}", std::process::id()));
+            let uid = std::fs::File::create_new(&probe)
+                .and_then(|_| std::fs::metadata(&probe))
+                .ok()
+                .map(|meta| meta.uid());
+            let _ = std::fs::remove_file(&probe);
+            uid
+        });
+        match self_uid {
+            Some(uid) => std::fs::metadata(path).is_ok_and(|meta| meta.uid() == uid),
+            None => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fcode_winjob::appcontainer::path_owner_is_current_user(path).unwrap_or(false)
+    }
+}
+
+fn add_managed_git_arguments_with(
+    command: &mut Command,
+    sandbox: &GitSandbox,
+    cwd: &Path,
+    dynamic_overrides: &[String],
+    trust_invocation_directory: bool,
+) {
     command.arg("--no-pager");
     // Managed git ignores the user's global/system configuration, so a folder
-    // the operator trusted via `safe.directory` (or that their own git already
-    // owns and accepts) would look like "dubious ownership" to a managed call
-    // running under a different token. Re-add exactly those paths. `*` is never
-    // passed, so git's ownership check always remains in force.
+    // the operator owns (git's own ownership rule accepts it) or trusted via
+    // `safe.directory` would look like "dubious ownership" to a managed call
+    // running under a different token. Re-add exactly those paths: the
+    // operator's verified entries always, and the invocation directory only
+    // while the current user owns it. A repository the operator has not
+    // trusted (not owned, not verified) therefore fails closed instead of
+    // being silently usable. `*` is never passed, so git's ownership check
+    // always remains in force.
     let mut safe_directories = sandbox.safe_directories.clone();
-    push_safe_directory(&mut safe_directories, canonical_safe_directory(cwd));
+    if trust_invocation_directory {
+        push_safe_directory(&mut safe_directories, canonical_safe_directory(cwd));
+    }
     for directory in safe_directories {
         command.args(["-c", &format!("safe.directory={directory}")]);
     }
@@ -1286,7 +1412,7 @@ fn build_managed_git_command(
     dynamic_overrides: &[String],
     use_sandbox: bool,
 ) -> Result<Command, ToolsError> {
-    let mut command = if use_sandbox && let Some(helper) = sandbox_helper() {
+    let mut command = if use_sandbox && let Some(helper) = &sandbox.helper {
         let mut command = Command::new(helper);
         command.args(["sandbox-exec", "--no-network"]);
         for extra in &sandbox.extra_writable {
@@ -1397,6 +1523,10 @@ fn discover_repo_command_overrides(
 }
 
 fn git_command(cwd: &Path, sandbox: &GitSandbox) -> Result<Command, ToolsError> {
+    if sandbox.helper.is_none() {
+        // `git_command_with` re-derives the overrides in helper-less mode.
+        return git_command_with(cwd, sandbox, &[]);
+    }
     let overrides = discover_repo_command_overrides(cwd, sandbox)?;
     git_command_with(cwd, sandbox, &overrides)
 }
@@ -1404,11 +1534,26 @@ fn git_command(cwd: &Path, sandbox: &GitSandbox) -> Result<Command, ToolsError> 
 /// Build a managed git command from overrides the caller already probed, so a
 /// multi-call operation reads the repository configuration once (see
 /// [`WorktreeManager::list_inspected`]).
+///
+/// The shared probe describes the configuration as it was when the probe ran.
+/// That is only acceptable while a sandbox helper contains whatever the
+/// repository configures: without a helper the command executes as plain
+/// unsandboxed git, and a driver the repository gained after the probe would
+/// run with daemon rights despite a stale override list. In helper-less mode
+/// the overrides are therefore re-derived from the configuration the executed
+/// call will actually read.
 fn git_command_with(
     cwd: &Path,
     sandbox: &GitSandbox,
     overrides: &[String],
 ) -> Result<Command, ToolsError> {
+    let fresh;
+    let overrides = if sandbox.helper.is_none() {
+        fresh = discover_repo_command_overrides(cwd, sandbox)?;
+        &fresh
+    } else {
+        overrides
+    };
     build_managed_git_command(cwd, sandbox, overrides, true)
 }
 
@@ -1444,6 +1589,9 @@ fn git_bytes_output(
     sandbox: &GitSandbox,
     args: &[&OsStr],
 ) -> Result<Output, ToolsError> {
+    if sandbox.helper.is_none() {
+        return git_bytes_output_with(cwd, sandbox, &[], args);
+    }
     let overrides = discover_repo_command_overrides(cwd, sandbox)?;
     git_bytes_output_with(cwd, sandbox, &overrides, args)
 }
@@ -1466,6 +1614,9 @@ fn git_bytes_output_with(
 }
 
 fn git_output(cwd: &Path, sandbox: &GitSandbox, args: &[&OsStr]) -> Result<String, ToolsError> {
+    if sandbox.helper.is_none() {
+        return git_output_with(cwd, sandbox, &[], args);
+    }
     let overrides = discover_repo_command_overrides(cwd, sandbox)?;
     git_output_with(cwd, sandbox, &overrides, args)
 }
@@ -1673,6 +1824,7 @@ fn git_apply(root: &Path, patch: &[u8], check_only: bool) -> Result<(), ToolsErr
         workspace: root.to_path_buf(),
         extra_writable: Vec::new(),
         safe_directories: Vec::new(),
+        helper: sandbox_helper(),
     };
     git_apply_sandboxed(root, &sandbox, patch, check_only)
 }
@@ -1781,6 +1933,172 @@ mod tests {
         std::fs::create_dir(&root).expect("repo dir");
         repo_at(&root);
         dir
+    }
+
+    fn bare_sandbox(root: &Path) -> GitSandbox {
+        GitSandbox {
+            workspace: root.to_path_buf(),
+            extra_writable: Vec::new(),
+            safe_directories: Vec::new(),
+            helper: None,
+        }
+    }
+
+    fn safe_directory_args(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .filter_map(|arg| {
+                let arg = arg.to_string_lossy().into_owned();
+                arg.starts_with("safe.directory=").then_some(arg)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn managed_git_arguments_trust_only_owned_invocation_directories() {
+        let root = tempfile::tempdir().expect("root");
+        let sandbox = bare_sandbox(root.path());
+        let trusted = root.path().join("lane");
+        std::fs::create_dir(&trusted).expect("lane");
+        assert!(current_user_owns(&trusted));
+        let mut command = std::process::Command::new("git");
+        add_managed_git_arguments(&mut command, &sandbox, &trusted, &[]);
+        let expected = format!("safe.directory={}", canonical_safe_directory(&trusted));
+        assert!(
+            safe_directory_args(&command).contains(&expected),
+            "an invocation directory the current user owns must be trusted"
+        );
+
+        // A directory another account owns is what "dubious ownership" means
+        // for the operator's own git; managed calls must not self-grant it.
+        // The filesystem root serves as the sample: it is owned by the
+        // superuser on every normal host and readable enough to stat.
+        let foreign: Option<&std::path::Path> = std::path::Path::new("/")
+            .metadata()
+            .ok()
+            .filter(|_| !current_user_owns(std::path::Path::new("/")))
+            .map(|_| std::path::Path::new("/"));
+
+        if let Some(foreign) = foreign {
+            assert!(
+                !current_user_owns(foreign),
+                "a directory owned by another account must not be trusted"
+            );
+            let mut command = std::process::Command::new("git");
+            add_managed_git_arguments(&mut command, &sandbox, foreign, &[]);
+            let leaked = format!("safe.directory={}", canonical_safe_directory(foreign));
+            assert!(
+                !safe_directory_args(&command).contains(&leaked),
+                "a directory owned by another account must never become safe.directory"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_less_calls_neutralise_drivers_the_repository_gained_after_a_probe() {
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        let manager = WorktreeManager::open(&root).expect("manager");
+        assert!(
+            manager.helper.is_none(),
+            "this test exercises the helper-less fallback"
+        );
+        let marker = dir.path().join("executed.marker");
+
+        // The listing shape probes the shared repository configuration once.
+        let shared = manager.discover_overrides().expect("clean probe");
+        assert!(
+            shared.iter().all(|entry| !entry.starts_with("filter.")),
+            "the probe must start from a clean configuration: {shared:?}"
+        );
+
+        // The repository then gains a clean filter that would execute `touch`
+        // for cleaned content: a config driver plus an attribute mapping and
+        // a worktree edit that keeps the blob size so git re-hashes the
+        // content (running the filter) instead of trusting the stat.
+        let config_path = root.join(".git").join("config");
+        let mut config = std::fs::read_to_string(&config_path).expect("config");
+        config.push_str("[filter \"x\"]\n\tclean = touch '");
+        config.push_str(&marker.display().to_string());
+        config.push_str("'\n");
+        std::fs::write(&config_path, config).expect("poisoned config");
+        std::fs::write(root.join(".gitattributes"), "* filter=x\n").expect("attributes");
+        std::fs::write(root.join("README.md"), "hellp\n").expect("same-size edit");
+
+        // A command built from the now-stale shared probe must neutralise the
+        // newly gained driver itself: in helper-less mode nothing outside the
+        // `-c` overrides contains repository-configured programs.
+        let command = git_command_with(&root, &manager.sandbox(), &shared).expect("command");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "filter.x.clean="),
+            "a driver gained after the shared probe must be neutralised anyway: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "filter.x.required=false"),
+            "the gained driver must not be marked required: {args:?}"
+        );
+
+        let listed = manager.list_inspected().expect("list");
+        assert!(
+            !marker.exists(),
+            "a driver the repository gained after a shared probe must never execute outside the sandbox"
+        );
+        let main = listed
+            .iter()
+            .find(|entry| entry.path == root)
+            .expect("main entry");
+        assert!(
+            matches!(main.state, WorktreeState::Ready) && main.unstaged,
+            "neutralising the driver must not disable the status call: {:?}",
+            main.state
+        );
+    }
+
+    #[test]
+    fn remove_requires_force_when_only_gitignored_files_would_be_deleted() {
+        let dir = repo();
+        let root = dir.path().join("main-repo");
+        let manager = WorktreeManager::open(&root).expect("manager");
+        let lane = manager.create("feature-i", "HEAD").expect("create");
+        std::fs::write(lane.path.join("secret.env"), "TOKEN=1\n").expect("secret");
+        // The exclusion lives in `.git/info/exclude`, which is not a file in
+        // the worktree itself: the lane stays clean and untracked-free while
+        // `secret.env` is gitignored.
+        let exclude_path = root.join(".git").join("info").join("exclude");
+        let mut exclude = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&exclude_path)
+            .expect("exclude");
+        std::io::Write::write_all(&mut exclude, b"secret.env\n").expect("exclude entry");
+
+        let listed = manager.list_inspected().expect("list");
+        let entry = listed
+            .iter()
+            .find(|item| item.name == "feature-i")
+            .expect("lane entry");
+        assert!(
+            !entry.dirty,
+            "a gitignored file must not mark the worktree dirty: the plain dirty check cannot see it"
+        );
+
+        assert!(
+            matches!(
+                manager.remove("feature-i", false),
+                Err(ToolsError::WorktreeIgnored(_, _))
+            ),
+            "an unforced removal must not silently delete gitignored user files"
+        );
+        assert!(
+            lane.path.join("secret.env").exists(),
+            "a refused removal must keep every file"
+        );
+        manager.remove("feature-i", true).expect("forced remove");
+        assert!(!lane.path.exists());
     }
 
     #[test]
