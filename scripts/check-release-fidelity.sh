@@ -72,72 +72,47 @@ elif command -v py >/dev/null 2>&1; then
 fi
 
 check_desktop_manifest() {
-  if [ "${#python_cmd[@]}" -gt 0 ]; then
-    "${python_cmd[@]}" - "$desktop_cargo" <<'PYEOF'
-import json
-import subprocess
+  if [ "${#python_cmd[@]}" -eq 0 ]; then
+    echo "RELEASE_FIDELITY_FAIL: Python 3.11+ (tomllib) or tomli is required to validate $desktop_cargo" >&2
+    return 1
+  fi
+  "${python_cmd[@]}" - "$desktop_cargo" <<'PYEOF'
 import sys
 
 cargo_toml = sys.argv[1]
 try:
     import tomllib
 except ModuleNotFoundError:
-    tomllib = None
-
-if tomllib is not None:
     try:
-        with open(cargo_toml, "rb") as fh:
-            data = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        print(f"RELEASE_FIDELITY_FAIL: could not parse {cargo_toml}: {exc}", file=sys.stderr)
-        sys.exit(1)
-    package = data.get("package") or {}
-    if package.get("autobins") is not False:
-        print(f"RELEASE_FIDELITY_FAIL: {cargo_toml} must set package.autobins = false", file=sys.stderr)
-        sys.exit(1)
-    bins = [entry.get("name") for entry in (data.get("bin") or []) if isinstance(entry, dict)]
-    if bins != ["fcode-desktop"]:
-        found = ", ".join(str(name) for name in bins) if bins else "none"
+        import tomli as tomllib
+    except ModuleNotFoundError:
         print(
-            f"RELEASE_FIDELITY_FAIL: {cargo_toml} must declare only fcode-desktop as [[bin]] (found: {found})",
+            f"RELEASE_FIDELITY_FAIL: Python 3.11+ (tomllib) or tomli is required to validate {cargo_toml}",
             file=sys.stderr,
         )
         sys.exit(1)
-    sys.exit(0)
 
 try:
-    raw = subprocess.check_output(
-        ["cargo", "metadata", "--manifest-path", cargo_toml, "--no-deps", "--format-version", "1"],
-        text=True,
-    )
-    meta = json.loads(raw)
-except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
-    print(f"RELEASE_FIDELITY_FAIL: tomllib unavailable and cargo metadata failed for {cargo_toml}: {exc}", file=sys.stderr)
+    with open(cargo_toml, "rb") as fh:
+        data = tomllib.load(fh)
+except (OSError, tomllib.TOMLDecodeError) as exc:
+    print(f"RELEASE_FIDELITY_FAIL: could not parse {cargo_toml}: {exc}", file=sys.stderr)
     sys.exit(1)
 
-pkg = next((p for p in meta.get("packages", []) if p.get("name") == "fcode-desktop"), None)
-if pkg is None:
-    print(f"RELEASE_FIDELITY_FAIL: fcode-desktop package not found in {cargo_toml}", file=sys.stderr)
+package = data.get("package") or {}
+if package.get("autobins") is not False:
+    print(f"RELEASE_FIDELITY_FAIL: {cargo_toml} must set package.autobins = false", file=sys.stderr)
     sys.exit(1)
-bins = [t.get("name") for t in pkg.get("targets", []) if "bin" in (t.get("kind") or [])]
+
+bins = [entry.get("name") for entry in (data.get("bin") or []) if isinstance(entry, dict)]
 if bins != ["fcode-desktop"]:
     found = ", ".join(str(name) for name in bins) if bins else "none"
     print(
-        f"RELEASE_FIDELITY_FAIL: {cargo_toml} must expose only fcode-desktop as a bin target (found: {found})",
+        f"RELEASE_FIDELITY_FAIL: {cargo_toml} must declare only fcode-desktop as [[bin]] (found: {found})",
         file=sys.stderr,
     )
     sys.exit(1)
 PYEOF
-    return $?
-  fi
-
-  if command -v cargo >/dev/null 2>&1; then
-    echo "RELEASE_FIDELITY_FAIL: Python 3 is required to validate package.autobins in $desktop_cargo" >&2
-    return 1
-  fi
-
-  echo "RELEASE_FIDELITY_FAIL: Python 3 is required to parse $desktop_cargo" >&2
-  return 1
 }
 
 if ! check_desktop_manifest; then
