@@ -1252,7 +1252,7 @@ fn add_managed_git_arguments(
 /// unless the operator listed it in `safe.directory` (those entries are
 /// passed separately from `sandbox.safe_directories`). A managed call under
 /// the AppContainer token cannot tell ownership from its own token, so only
-/// this check — made outside the sandbox — decides whether the invocation
+/// this check, made outside the sandbox, decides whether the invocation
 /// directory may be re-added as `safe.directory`. A directory the operator
 /// does not own and has not verified stays unusable, failing closed.
 fn current_user_owns(path: &Path) -> bool {

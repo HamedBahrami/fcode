@@ -2092,7 +2092,7 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
             // a sandboxed child just created (and whose parent ACL the
             // sandbox has just finished adjusting) can hold the final open
             // denied for a few milliseconds before it succeeds. Retrying the
-            // canonicalization changes nothing about what may pass — only a
+            // canonicalization changes nothing about what may pass: only a
             // path that resolves is ever authorised, and a persistent
             // failure still fails closed with the last error.
             return canonicalize_existing(path).map_err(|_| {
@@ -3910,9 +3910,9 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         let file = dir.path().join("present.txt");
         std::fs::write(&file, "x").expect("file");
 
-        // A failure that clears after two attempts — what an anti-malware
-        // scan or a parent-ACL update racing a freshly created sandbox
-        // directory looks like on Windows — still resolves to the real path.
+        // A failure that clears after two attempts, like the anti-malware
+        // scan or parent-ACL update that can race a freshly created sandbox
+        // directory on Windows, still resolves to the real path.
         let attempts = AtomicUsize::new(0);
         let resolved = canonicalize_existing_with(file.to_path_buf(), |_| {
             match attempts.fetch_add(1, Ordering::SeqCst) {

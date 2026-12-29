@@ -62,8 +62,8 @@ Every tool invocation carries the canonical session workspace. The dispatcher:
 1. builds a `Policy` for that root;
 2. resolves the target with `canonicalize` for existing paths; a denial fails
    closed rather than falling back to an unresolved lexical path (a transient
-   open denial — anti-malware or parent-ACL races around freshly created
-   sandbox directories on Windows — is retried a few times first; only a path
+   open denial (anti-malware or parent-ACL races around freshly created
+   sandbox directories on Windows) is retried a few times first; only a path
    that actually resolves is ever authorised);
 3. lexically normalizes `..` against the root and rejects any traversal that
    would leave it;
