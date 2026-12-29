@@ -2095,9 +2095,9 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
             // canonicalization changes nothing about what may pass: only a
             // path that resolves is ever authorised, and a persistent
             // failure still fails closed with the last error.
-            return canonicalize_existing(path).map_err(|_| {
+            return canonicalize_existing(path).map_err(|error| {
                 ToolsError::PolicyDenied(format!(
-                    "cannot canonically resolve existing path {}",
+                    "cannot canonically resolve existing path {} (last attempt: {error})",
                     path.display()
                 ))
             });
@@ -2121,6 +2121,10 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
 /// platform races; see [`resolve_path`]. Every attempt is a real
 /// canonicalization, so a path that only becomes resolvable after the retry
 /// budget is exhausted still reports the error of the final attempt.
+/// The budget (~1.9 s worst case) covers anti-malware "block at first
+/// sight" holds, which on fresh CI runners can stall the first real open of
+/// a newly created directory for seconds; a request that genuinely races
+/// that hold should wait briefly rather than fail.
 fn canonicalize_existing(path: &Path) -> std::io::Result<PathBuf> {
     canonicalize_existing_with(path.to_path_buf(), std::fs::canonicalize)
 }
@@ -2133,7 +2137,7 @@ fn canonicalize_existing_with(
         Ok(resolved) => return Ok(resolved),
         Err(error) => error,
     };
-    for delay_ms in [25u64, 100, 300] {
+    for delay_ms in [25u64, 100, 300, 600, 900] {
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         last = match canonicalize(path.clone()) {
             Ok(resolved) => return Ok(resolved),
@@ -3936,7 +3940,7 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         })
         .expect_err("a persistent denial must fail closed");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
 
         // End to end: a path that exists but can never be canonicalised is
         // still denied. On Linux the cwd link of another uid's process is
