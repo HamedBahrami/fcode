@@ -47,7 +47,6 @@ pub struct SandboxRequest<'a> {
 pub fn run(request: SandboxRequest<'_>) -> io::Result<i32> {
     imp::run(request)
 }
-
 /// Non-Windows placeholder for the AppContainer launcher.
 ///
 /// # Errors
@@ -59,6 +58,29 @@ pub fn run(_request: SandboxRequest<'_>) -> io::Result<i32> {
         io::ErrorKind::Unsupported,
         "Windows AppContainer is only available on Windows",
     ))
+}
+
+/// Whether the filesystem owner of `path` is the user of the current process.
+///
+/// This mirrors the ownership rule git itself applies before accepting a
+/// repository (a directory owned by the caller is accepted; anything else
+/// needs an explicit `safe.directory`). When ownership cannot be read at all
+/// the answer is `Ok(true)`, matching git's behaviour of skipping the
+/// ownership check rather than inventing a denial. Outside Windows the
+/// comparison is made by the caller from the file's uid, so this accepts.
+///
+/// # Errors
+///
+/// Returns the OS error when the process token cannot be read.
+#[cfg(windows)]
+pub fn path_owner_is_current_user(path: &Path) -> io::Result<bool> {
+    imp::path_owner_is_current_user(path)
+}
+
+/// Non-Windows owner probe; see the Windows documentation above.
+#[cfg(not(windows))]
+pub fn path_owner_is_current_user(_path: &Path) -> io::Result<bool> {
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -74,8 +96,8 @@ mod imp {
         NtOpenDirectoryObject, NtOpenSymbolicLinkObject, NtSetSecurityObject,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE,
-        UNICODE_STRING, WAIT_ABANDONED, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        OBJ_CASE_INSENSITIVE, UNICODE_STRING, WAIT_ABANDONED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW, GetNamedSecurityInfoW,
@@ -87,9 +109,11 @@ mod imp {
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetSecurityDescriptorControl,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED,
-        SE_DACL_PROTECTED, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+        SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Security::{
         InitializeSecurityDescriptor, MakeSelfRelativeSD, SECURITY_DESCRIPTOR, SetFileSecurityW,
@@ -106,10 +130,10 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW,
         CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-        GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ReleaseMutex,
-        ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, Sleep, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+        OpenProcessToken, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
+        ReleaseMutex, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, Sleep,
+        UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     const SE_GROUP_ENABLED_ATTRIBUTE: u32 = 0x0000_0004;
@@ -351,8 +375,12 @@ mod imp {
     /// revoker. An active user shares read/write but not delete, so an
     /// exclusive probe requesting `DELETE` fails while any launch is still
     /// running, and launches fail (and retry) while the revoker holds the
-    /// file. `None` reports a sharing violation.
-    fn open_root_lock(path: &Path, exclusive: bool) -> Option<OwnedHandle> {
+    /// file. The error carries the Win32 failure code: 32 and 33 (sharing and
+    /// lock violation) mean another launch is actively using the root; every
+    /// other code means the usage signal itself is unavailable (a replaced or
+    /// corrupted lock file, denied access) and must not be mistaken for a
+    /// benign "someone else is running".
+    fn open_root_lock(path: &Path, exclusive: bool) -> Result<OwnedHandle, u32> {
         let path_w = wide(&clean_path(path));
         let (access, share) = if exclusive {
             (DELETE_ACCESS, 0u32)
@@ -371,7 +399,35 @@ mod imp {
                 std::ptr::null_mut(),
             )
         };
-        (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(OwnedHandle(handle))
+        if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+            Ok(OwnedHandle(handle))
+        } else {
+            // SAFETY: GetLastError reports this thread's CreateFileW failure.
+            Err(unsafe { GetLastError() })
+        }
+    }
+
+    /// Strips a leftover explicit grant for `sid` on `root` when no launch is
+    /// using the root, and reports whether the strip ran.
+    ///
+    /// A sandbox helper that is killed after granting and before revoking
+    /// leaks its explicit ACE: the profile SID is reused by later launches of
+    /// the same workspace, so without reconciliation that write grant would
+    /// outlive every command that asked for it. The exclusive lock probe is
+    /// the usage signal: when it succeeds no other launch holds the root, so
+    /// any grant present is stale. The probe handle is held across the strip
+    /// so no launch can start using the root while its entry is removed.
+    fn reconcile_stale_extra_grant(
+        lock_path: &Path,
+        root: &Path,
+        sid: PSID,
+    ) -> Result<bool, io::Error> {
+        let Ok(probe) = open_root_lock(lock_path, true) else {
+            return Ok(false);
+        };
+        revoke_grants(root, sid)?;
+        drop(probe);
+        Ok(true)
     }
 
     /// Remove every explicit ACE in `path`'s DACL that grants to `sid`.
@@ -526,8 +582,23 @@ mod imp {
             // The caller's active-user handles were closed first (they are
             // declared later and therefore dropped earlier). An exclusive
             // open only succeeds when no other launch is using this root.
-            let Some(exclusive) = open_root_lock(&self.lock_path, true) else {
-                return;
+            let exclusive = match open_root_lock(&self.lock_path, true) {
+                Ok(handle) => handle,
+                // 32/33 are the sharing and lock violation codes: another
+                // launch still uses the root and its own exit revokes.
+                Err(32) | Err(33) => return,
+                Err(code) => {
+                    // The usage signal itself is unusable (a replaced or
+                    // corrupted lock file, a denied open). Revoking blindly
+                    // could pull the grant out from under a running launch,
+                    // so the grant stays and the failure is surfaced; the
+                    // next launch requesting this root reconciles it.
+                    eprintln!(
+                        "fcode-winjob: cannot check sandbox root usage for {} (usage lock failed with code {code}); keeping its grant for the next launch to reconcile",
+                        self.root.display()
+                    );
+                    return;
+                }
             };
             if let Err(error) = revoke_grants(&self.root, self.sid) {
                 // The next launch re-grants the access; the window stays open
@@ -1044,6 +1115,77 @@ mod imp {
         format!("fcode-ws-{hex}")
     }
 
+    /// Compare the owner SID of `path` against the current process token's
+    /// user SID; see the `path_owner_is_current_user` documentation above.
+    pub fn path_owner_is_current_user(path: &Path) -> io::Result<bool> {
+        let path_w = wide(&clean_path(path));
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid path and out pointers; descriptor freed below.
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if error != 0 {
+            // No ownership information (filesystem without owner semantics,
+            // or no read-control access): git skips its ownership check in
+            // exactly this situation, so accept here as well.
+            return Ok(true);
+        }
+        let result = (|| -> io::Result<bool> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: pseudo-handle; valid out pointer.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut size = 0u32;
+            // SAFETY: first call only asks for the buffer size.
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
+            }
+            let mut buffer: Vec<u8> = vec![0; size.max(1) as usize];
+            // SAFETY: buffer is sized from the reported requirement.
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buffer.as_mut_ptr().cast(),
+                    size,
+                    &mut size,
+                )
+            };
+            // SAFETY: closes the token handle opened above.
+            unsafe { CloseHandle(token) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a successful TokenUser query wrote a TOKEN_USER whose
+            // Sid pointer references the same buffer.
+            let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+            // SAFETY: both pointers reference valid SID values.
+            let same = unsafe {
+                EqualSid(
+                    owner.cast::<std::ffi::c_void>(),
+                    token_user.User.Sid.cast::<std::ffi::c_void>(),
+                )
+            } != 0;
+            Ok(same)
+        })();
+        // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+        unsafe {
+            LocalFree(descriptor.cast::<std::ffi::c_void>());
+        }
+        result
+    }
+
     fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> io::Result<PathBuf> {
         let direct = PathBuf::from(program);
         if direct.is_absolute() || program.contains(['/', '\\']) {
@@ -1202,13 +1344,23 @@ mod imp {
                 continue;
             }
             let lock_path = extra_root_lock_path(&profile_name, &extra);
+            // Reconcile a crashed predecessor before registering (see
+            // `reconcile_stale_extra_grant`): a grant left behind by a killed
+            // helper is stripped while the root is provably unused, so it
+            // cannot leak into this launch's lifetime accounting.
+            if let Err(error) = reconcile_stale_extra_grant(&lock_path, &extra, sid.0) {
+                eprintln!(
+                    "fcode-winjob: failed to reconcile a stale sandbox grant for {}: {error}",
+                    extra.display()
+                );
+            }
             // Register as an active user of this root before granting, so a
             // finishing launch's revocation cannot slip between this grant
             // and this launch's first file open. A failed open means another
             // process is mid-revocation; retry briefly, then fail closed.
             let mut active = None;
             for _ in 0..40 {
-                if let Some(handle) = open_root_lock(&lock_path, false) {
+                if let Ok(handle) = open_root_lock(&lock_path, false) {
                     active = Some(handle);
                     break;
                 }
@@ -1503,6 +1655,115 @@ mod imp {
             let code = run_write(std::slice::from_ref(&outside), &again).expect("re-granted run");
             assert_eq!(code, 0, "an extra root must be grantable again");
             assert!(again.exists());
+        }
+
+        /// Number of explicit access-allowed ACEs for `sid` in `path`'s DACL.
+        fn explicit_grant_count(path: &Path, sid: PSID) -> usize {
+            let path_w = wide(&clean_path(path));
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: valid path and out pointers; descriptor freed below.
+            let error = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(error, 0, "read DACL of {}", path.display());
+            let mut count = 0u32;
+            let mut entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+            // SAFETY: dacl points into the descriptor, which is freed after
+            // this read; the returned buffer is freed below.
+            let read = unsafe { GetExplicitEntriesFromAclW(dacl, &mut count, &mut entries) };
+            let mut grants = 0usize;
+            if read == 0 && !entries.is_null() {
+                for index in 0..count {
+                    // SAFETY: index is bounded by the count returned above.
+                    let entry = unsafe { &*entries.add(index as usize) };
+                    if entry.grfAccessMode == GRANT_ACCESS
+                        && entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
+                        && !entry.Trustee.ptstrName.is_null()
+                        // SAFETY: both pointers reference valid SID values.
+                        && unsafe {
+                            EqualSid(entry.Trustee.ptstrName.cast::<std::ffi::c_void>(), sid)
+                        } != 0
+                    {
+                        grants += 1;
+                    }
+                }
+                // SAFETY: entries allocated by GetExplicitEntriesFromAclW.
+                unsafe { LocalFree(entries.cast::<std::ffi::c_void>()) };
+            }
+            // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+            unsafe { LocalFree(descriptor.cast::<std::ffi::c_void>()) };
+            grants
+        }
+
+        #[test]
+        fn stale_grant_from_a_dead_helper_is_stripped_when_no_launch_uses_the_root() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let workspace = dir.path().join("workspace");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            std::fs::create_dir_all(&outside).expect("outside");
+            let workspace = std::fs::canonicalize(&workspace).expect("canonical workspace");
+            let outside = std::fs::canonicalize(&outside).expect("canonical outside");
+            let profile_name = profile_name_for_workspace(&workspace);
+            let sid = create_or_derive_profile(&profile_name).expect("profile");
+            let lock_path = extra_root_lock_path(&profile_name, &outside);
+            let _ = std::fs::remove_file(&lock_path);
+
+            // What a helper killed between grant and revoke leaves behind:
+            // an explicit grant for the reused profile SID and no handle on
+            // the usage lock.
+            grant_access(
+                &outside,
+                sid.0,
+                FILE_ALL_ACCESS,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )
+            .expect("planted grant");
+            assert_eq!(explicit_grant_count(&outside, sid.0), 1);
+
+            // With no active user, the next launch's reconciliation strips
+            // the leftover entry before re-granting.
+            assert!(
+                reconcile_stale_extra_grant(&lock_path, &outside, sid.0).expect("reconcile"),
+                "an unused root must be reconciled"
+            );
+            assert_eq!(
+                explicit_grant_count(&outside, sid.0),
+                0,
+                "reconciliation must remove the stale grant"
+            );
+
+            // While a launch is using the root, reconciliation must refuse:
+            // the grant belongs to that launch and stripping it would break
+            // a running command.
+            let active = open_root_lock(&lock_path, false).expect("active user");
+            grant_access(
+                &outside,
+                sid.0,
+                FILE_ALL_ACCESS,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )
+            .expect("planted grant again");
+            assert!(
+                !reconcile_stale_extra_grant(&lock_path, &outside, sid.0).expect("busy reconcile"),
+                "an active user must block reconciliation"
+            );
+            assert_eq!(explicit_grant_count(&outside, sid.0), 1);
+            revoke_grants(&outside, sid.0).expect("cleanup");
+            drop(active);
+            let _ = std::fs::remove_file(&lock_path);
         }
     }
 }
