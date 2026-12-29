@@ -393,7 +393,7 @@ fn apply_landlock(policy: &SandboxPolicy) -> Result<(), ToolsError> {
         restrict_with!(fs_ruleset);
     } else {
         let fs_net_ruleset = fs_ruleset
-            .handle_access(AccessNet::from_all(abi))
+            .handle_access(AccessNet::from_all(ABI::V4))
             .map_err(|error: RulesetError| ToolsError::Sandbox(error.to_string()))?;
         restrict_with!(fs_net_ruleset);
     }
