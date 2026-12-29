@@ -83,6 +83,46 @@ pub fn path_owner_is_current_user(_path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Compact security-state summaries of `paths`, for denial forensics.
+///
+/// The report never changes a decision; it only explains a filesystem
+/// operation that already failed, so a log line carries the state a support
+/// engineer would otherwise have to reproduce to read: on Windows the owner,
+/// DACL protection and up to eight ACEs of each path; on unix the mode and
+/// ownership. Entries are one string per input path, in input order.
+#[cfg(windows)]
+pub fn dacl_report(paths: &[&Path]) -> Vec<String> {
+    imp::dacl_report(paths)
+}
+
+/// Non-Windows descriptor summaries; see the Windows documentation above.
+#[cfg(not(windows))]
+pub fn dacl_report(paths: &[&Path]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) => format!(
+                        "{}: mode=0o{:o} uid={} gid={}",
+                        path.display(),
+                        meta.mode(),
+                        meta.uid(),
+                        meta.gid()
+                    ),
+                    Err(error) => format!("{}: metadata failed: {error}", path.display()),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                format!("{}: no descriptor probe", path.display())
+            }
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::BTreeMap;
@@ -100,18 +140,18 @@ mod imp {
         OBJ_CASE_INSENSITIVE, UNICODE_STRING, WAIT_ABANDONED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW, GetNamedSecurityInfoW,
-        GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-        TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+        ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW,
+        GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
     };
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetSecurityDescriptorControl,
-        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
-        SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
+        GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED,
+        SE_DACL_PROTECTED, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
         SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER, TokenUser,
         UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
@@ -1186,6 +1226,136 @@ mod imp {
         result
     }
 
+    /// Sid as its canonical `S-…` text; `?` when the conversion fails.
+    fn sid_text(sid: PSID) -> String {
+        if sid.is_null() {
+            return "none".to_string();
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: sid is a valid SID from a security descriptor; the
+        // returned string is owned by the system and freed below.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+            return "?".to_string();
+        }
+        // SAFETY: text is a NUL-terminated system-allocated wide string.
+        let mut wide_len = 0usize;
+        unsafe {
+            while *text.add(wide_len) != 0 {
+                wide_len += 1;
+            }
+            let units = std::slice::from_raw_parts(text, wide_len);
+            let owned = String::from_utf16_lossy(units);
+            LocalFree(text.cast::<std::ffi::c_void>());
+            owned
+        }
+    }
+
+    pub fn dacl_report(paths: &[&Path]) -> Vec<String> {
+        paths.iter().map(|path| describe_security(path)).collect()
+    }
+
+    fn describe_security(path: &Path) -> String {
+        let path_w = match std::ffi::OsStr::to_str(path.as_os_str()) {
+            Some(_) => wide(&clean_path(path)),
+            None => return format!("{}: unreadable path", path.display()),
+        };
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: valid path and out pointers; descriptor freed below.
+        let error = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if error != 0 || descriptor.is_null() {
+            if !descriptor.is_null() {
+                // SAFETY: descriptor allocated by the failed query call.
+                unsafe {
+                    LocalFree(descriptor.cast::<std::ffi::c_void>());
+                }
+            }
+            return format!("{}: security query failed ({error})", path.display());
+        }
+        let protection = match DaclControl::read(descriptor) {
+            Some(control) if control.protected => "protected",
+            Some(control) if control.auto_inherited => "auto-inherited",
+            Some(_) => "unprotected",
+            None => "unknown",
+        };
+        let mut out = format!(
+            "{}: owner={} dacl={protection}",
+            path.display(),
+            sid_text(owner)
+        );
+        if dacl.is_null() {
+            out.push_str(" NULL-DACL(allow-all)");
+        } else {
+            let mut index = 0u32;
+            let mut total = 0u32;
+            loop {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: the descriptor (and its DACL) is alive; GetAce only
+                // writes the out pointer for a bounded index.
+                if unsafe { GetAce(dacl.cast(), index, &mut ace) } == 0 || ace.is_null() {
+                    break;
+                }
+                total += 1;
+                if total <= 8 {
+                    // SAFETY: GetAce returned a pointer to a complete ACE.
+                    let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+                    // ACCESS_ALLOWED_ACE_TYPE (0) places the SID at +8,
+                    // ACCESS_DENIED_ACE_TYPE (1) carries one extra u32 and
+                    // places it at +12; both keep the mask at +4.
+                    if matches!(header.AceType, 0 | 1) {
+                        let denied = header.AceType == 1;
+                        // SAFETY: the ACE body holds the mask and, at the
+                        // type-dependent offset, the SID.
+                        let (mask, sid) = unsafe {
+                            (
+                                std::ptr::read_unaligned(ace.cast::<u8>().add(4).cast::<u32>()),
+                                ace.cast::<u8>()
+                                    .add(if denied { 12 } else { 8 })
+                                    .cast::<std::ffi::c_void>(),
+                            )
+                        };
+                        out.push_str(&format!(
+                            " ace[{}:0x{mask:08x}:fl=0x{:02x}:sid={}]",
+                            if denied { "deny" } else { "allow" },
+                            header.AceFlags,
+                            sid_text(sid.cast())
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            " ace[type={}:fl=0x{:02x}:size={}]",
+                            header.AceType, header.AceFlags, header.AceSize
+                        ));
+                    }
+                }
+                index += 1;
+            }
+            if total > 8 {
+                out.push_str(&format!(" +{} more", total - 8));
+            }
+            if total == 0 {
+                out.push_str(" EMPTY-DACL(deny-all)");
+            }
+        }
+        // SAFETY: descriptor allocated by GetNamedSecurityInfoW above; the
+        // owner and DACL pointers referenced from it are no longer used.
+        unsafe {
+            LocalFree(descriptor.cast::<std::ffi::c_void>());
+        }
+        out
+    }
+
     fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> io::Result<PathBuf> {
         let direct = PathBuf::from(program);
         if direct.is_absolute() || program.contains(['/', '\\']) {
@@ -1602,6 +1772,16 @@ mod imp {
     mod tests {
         use super::*;
         use crate::appcontainer::SandboxRequest;
+
+        #[test]
+        fn dacl_report_names_the_owner_and_the_grants() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let report = dacl_report(&[dir.path()]).join("; ");
+            assert!(report.contains("owner=S-"), "{report}");
+            assert!(report.contains("dacl="), "{report}");
+            assert!(report.contains("ace[allow:0x"), "{report}");
+            assert!(report.contains(":sid=S-"), "{report}");
+        }
 
         #[test]
         fn extra_writable_grant_is_revoked_after_the_child_exits() {

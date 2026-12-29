@@ -2096,8 +2096,21 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
             // path that resolves is ever authorised, and a persistent
             // failure still fails closed with the last error.
             return canonicalize_existing(path).map_err(|error| {
+                // Name the state a support engineer would otherwise have to
+                // reproduce to read: the OS error of the final attempt plus
+                // the security descriptors of the path and its parents.
+                let mut targets: Vec<&Path> = Vec::new();
+                let mut cursor = path;
+                for _ in 0..3 {
+                    targets.push(cursor);
+                    match cursor.parent() {
+                        Some(parent) => cursor = parent,
+                        None => break,
+                    }
+                }
+                let report = report_descriptors(&targets);
                 ToolsError::PolicyDenied(format!(
-                    "cannot canonically resolve existing path {} (last attempt: {error})",
+                    "cannot canonically resolve existing path {} (last attempt: {error}; descriptors: {report})",
                     path.display()
                 ))
             });
@@ -2127,6 +2140,44 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
 /// that hold should wait briefly rather than fail.
 fn canonicalize_existing(path: &Path) -> std::io::Result<PathBuf> {
     canonicalize_existing_with(path.to_path_buf(), std::fs::canonicalize)
+}
+
+/// Security-relevant state of `paths` for denial forensics: on Windows the
+/// owner, DACL protection and ACEs via the winjob summariser; elsewhere the
+/// POSIX mode and ownership. It never changes a decision; it annotates a
+/// failure that already happened.
+fn report_descriptors(paths: &[&Path]) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        fcode_winjob::appcontainer::dacl_report(paths).join(" | ")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        paths
+            .iter()
+            .map(|path| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) => format!(
+                            "{}: mode=0o{:o} uid={} gid={}",
+                            path.display(),
+                            meta.mode(),
+                            meta.uid(),
+                            meta.gid()
+                        ),
+                        Err(error) => format!("{}: metadata failed: {error}", path.display()),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    format!("{}: no descriptor probe", path.display())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
 }
 
 fn canonicalize_existing_with(
@@ -3905,6 +3956,28 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         let long = "*".repeat(65_536);
         assert!(glob_match(&long, "some/path", true, true));
         assert!(!glob_match("a*b", "ac", true, false));
+    }
+
+    #[test]
+    fn denial_names_the_os_error_and_the_descriptor_state() {
+        // A persistent denial must say what the machine is actually doing:
+        // the failing OS error and the security state of the path and its
+        // parents, so a CI failure names its cause from the log alone.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dangling = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("absent-target"), &dangling)
+                .expect("symlink");
+            // The link exists (so resolution must not take the lexical path)
+            // yet no canonical form can ever be produced, in any harness.
+            let message = match resolve_path(&dangling) {
+                Err(ToolsError::PolicyDenied(message)) => message,
+                other => panic!("expected a denial, got {other:?}"),
+            };
+            assert!(message.contains("last attempt:"), "{message}");
+            assert!(message.contains("mode="), "{message}");
+        }
     }
 
     #[test]
