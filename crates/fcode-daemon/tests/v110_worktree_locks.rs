@@ -673,10 +673,26 @@ async fn worktree_session_isolation_review_and_safe_teardown() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{inspected}");
-    assert_eq!(inspected["worktree"]["dirty"], json!(true));
-    assert_eq!(inspected["worktree"]["unstaged"], json!(true));
-    assert_eq!(inspected["worktree"]["untracked"], json!(true));
-    assert_eq!(inspected["worktree"]["staged"], json!(false));
+    assert_eq!(
+        inspected["worktree"]["dirty"],
+        json!(true),
+        "inspected: {inspected}"
+    );
+    assert_eq!(
+        inspected["worktree"]["unstaged"],
+        json!(true),
+        "inspected: {inspected}"
+    );
+    assert_eq!(
+        inspected["worktree"]["untracked"],
+        json!(true),
+        "inspected: {inspected}"
+    );
+    assert_eq!(
+        inspected["worktree"]["staged"],
+        json!(false),
+        "inspected: {inspected}"
+    );
 
     let (status, diff) = http_json(
         &client,
