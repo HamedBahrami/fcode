@@ -2087,7 +2087,15 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
             // The path exists (possibly as a symlink). A canonicalization
             // failure here is a permission or reparse-point failure; fail
             // closed instead of degrading to an unresolved lexical path.
-            return std::fs::canonicalize(path).map_err(|_| {
+            // The failure is first given a brief chance to clear: on Windows
+            // an anti-malware scan, the search indexer, or a directory that
+            // a sandboxed child just created (and whose parent ACL the
+            // sandbox has just finished adjusting) can hold the final open
+            // denied for a few milliseconds before it succeeds. Retrying the
+            // canonicalization changes nothing about what may pass — only a
+            // path that resolves is ever authorised, and a persistent
+            // failure still fails closed with the last error.
+            return canonicalize_existing(path).map_err(|_| {
                 ToolsError::PolicyDenied(format!(
                     "cannot canonically resolve existing path {}",
                     path.display()
@@ -2107,6 +2115,32 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf, ToolsError> {
         return Ok(parent.join(name));
     }
     normalize_lexical(path)
+}
+
+/// `std::fs::canonicalize` with a short bounded retry for transient
+/// platform races; see [`resolve_path`]. Every attempt is a real
+/// canonicalization, so a path that only becomes resolvable after the retry
+/// budget is exhausted still reports the error of the final attempt.
+fn canonicalize_existing(path: &Path) -> std::io::Result<PathBuf> {
+    canonicalize_existing_with(path.to_path_buf(), std::fs::canonicalize)
+}
+
+fn canonicalize_existing_with(
+    path: PathBuf,
+    mut canonicalize: impl FnMut(PathBuf) -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    let mut last = match canonicalize(path.clone()) {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) => error,
+    };
+    for delay_ms in [25u64, 100, 300] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        last = match canonicalize(path.clone()) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) => error,
+        };
+    }
+    Err(last)
 }
 
 fn normalize_lexical(path: &Path) -> Result<PathBuf, ToolsError> {
@@ -3867,6 +3901,57 @@ entries = [{ pattern = "evilbinary", allow_shell = true }]
         let long = "*".repeat(65_536);
         assert!(glob_match(&long, "some/path", true, true));
         assert!(!glob_match("a*b", "ac", true, false));
+    }
+
+    #[test]
+    fn existing_path_canonicalization_retries_transient_failures_and_keeps_failing_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("present.txt");
+        std::fs::write(&file, "x").expect("file");
+
+        // A failure that clears after two attempts — what an anti-malware
+        // scan or a parent-ACL update racing a freshly created sandbox
+        // directory looks like on Windows — still resolves to the real path.
+        let attempts = AtomicUsize::new(0);
+        let resolved = canonicalize_existing_with(file.to_path_buf(), |_| {
+            match attempts.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(std::io::Error::other("transient denial")),
+                _ => std::fs::canonicalize(&file),
+            }
+        })
+        .expect("a transient denial must be retried before failing");
+        assert_eq!(resolved, std::fs::canonicalize(&file).expect("canonical"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // A persistent failure still fails closed, reporting the last
+        // attempt's error; no lexical fallback is ever taken here.
+        let attempts = AtomicUsize::new(0);
+        let error = canonicalize_existing_with(file.to_path_buf(), |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        })
+        .expect_err("a persistent denial must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+        // End to end: a path that exists but can never be canonicalised is
+        // still denied. On Linux the cwd link of another uid's process is
+        // exactly that; the check skips where it does not apply.
+        #[cfg(target_os = "linux")]
+        {
+            let foreign_cwd = std::path::Path::new("/proc/1/cwd");
+            if foreign_cwd.symlink_metadata().is_ok() && std::fs::canonicalize(foreign_cwd).is_err()
+            {
+                assert!(matches!(
+                    resolve_path(foreign_cwd),
+                    Err(ToolsError::PolicyDenied(_))
+                ));
+            }
+        }
     }
 
     #[test]
