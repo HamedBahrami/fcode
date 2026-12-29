@@ -502,8 +502,9 @@ mod tests {
     #[test]
     fn no_network_is_enforceable_wherever_the_linux_sandbox_applies() {
         // The managed git sandbox hard-requires Landlock filesystem ABI 5; on
-        // every kernel where it can run, network (ABI 4) must be enforceable too,
-        // so `--no-network` is never silently ignored. If the host has no
+        // every kernel where it can run, the TCP network restriction (ABI 4,
+        // which covers TCP bind/connect only) must be enforceable too, so
+        // `--no-network` is never silently ignored. If the host has no
         // Landlock at all, the helper refuses to run the command unsandboxed.
         if !landlock_supported() {
             return;

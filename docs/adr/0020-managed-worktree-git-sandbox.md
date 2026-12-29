@@ -17,15 +17,22 @@ privileges crosses the session sandbox.
 ## Decision
 
 1. **OS sandbox for managed git.** Every managed git invocation runs through
-   `fcode-daemon sandbox-exec` with network disabled: denied by Seatbelt on
-   macOS, by the absent `internetClient` capability under the Windows
-   AppContainer, and by Landlock network rules on Linux. A kernel that cannot
-   enforce the sandbox fails the call instead of running it unsandboxed.
+   `fcode-daemon sandbox-exec` with network restricted: fully denied by
+   Seatbelt on macOS and by the absent `internetClient` capability under the
+   Windows AppContainer; on Linux Landlock network rules deny every TCP
+   connect and bind, and because Landlock's network access class (ABI 4)
+   contains only TCP rights, UDP, ICMP and raw sockets are not covered there.
+   A kernel that cannot enforce the sandbox fails the call instead of running
+   it unsandboxed.
    `SandboxPolicy` supports additional scoped writable roots so the repository
    root and the managed `.fcode-worktrees` directory are writable while writes
    elsewhere (including marker files outside the workspace) are denied by
    Landlock, Seatbelt, or AppContainer. When the helper is unavailable,
-   git-native hardening is still applied.
+   git-native hardening is still applied; because nothing then contains a
+   repository-configured program outside the sandbox, the `-c` neutralisation
+   overrides are re-derived per call from the configuration that executed
+   command itself reads, so a driver gained by the repository after an
+   earlier probe is neutralised rather than executed.
 2. **Git-native command suppression.** Managed invocations start from a cleared
    environment (so an inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
    or `GIT_CONFIG_PARAMETERS` cannot redirect a managed call) and re-add only
@@ -61,6 +68,10 @@ privileges crosses the session sandbox.
   while preserving the existing `sandbox-exec <workspace> -- <program>` form.
 - On Windows, an explicit write ACE for an out-of-workspace `--rw` root lives
   exactly as long as the sandbox launches that requested it: the last one to
-  exit revokes it, and a later launch must request the root again. The shared
-  profile SID therefore never carries a write grant that no running command
-  asked for.
+  exit revokes it, and a later launch must request the root again. A helper
+  killed before revoking leaves its entry behind; the next launch requesting
+  that root detects (via the usage lock) that no launch is using the root and
+  strips the stale entry before re-granting, so the shared profile SID never
+  durably carries a write grant that no running command asked for. A root no
+  command ever requests again keeps the entry until the workspace profile is
+  removed.

@@ -61,7 +61,10 @@ Every tool invocation carries the canonical session workspace. The dispatcher:
 
 1. builds a `Policy` for that root;
 2. resolves the target with `canonicalize` for existing paths; a denial fails
-   closed rather than falling back to an unresolved lexical path;
+   closed rather than falling back to an unresolved lexical path (a transient
+   open denial — anti-malware or parent-ACL races around freshly created
+   sandbox directories on Windows — is retried a few times first; only a path
+   that actually resolves is ever authorised);
 3. lexically normalizes `..` against the root and rejects any traversal that
    would leave it;
 4. rejects broken symlinks and symlink targets outside the root;
@@ -296,14 +299,20 @@ requests, so a restart cannot silently execute a privileged call.
   Worktrees live under the shared sibling directory
   `<repo-parent>/.fcode-worktrees/<name>` on branch `fcode/<name>`.
 - Managed worktree git commands run through `fcode-daemon sandbox-exec` with
-  networking disabled (denied by Seatbelt on macOS, by the absent
-  `internetClient` capability under the Windows AppContainer, and by Landlock
-  network rules on Linux); the repository root and shared `.fcode-worktrees`
-  directory are the only writable roots. The `.fcode-worktrees` directory sits
+  networking restricted (fully denied by Seatbelt on macOS and by the absent
+  `internetClient` capability under the Windows AppContainer; on Linux Landlock
+  network rules deny every TCP connect and bind, but Landlock's network class
+  covers TCP only, so UDP, ICMP and raw sockets remain reachable inside a
+  `--no-network` managed git call on Linux); the repository root and shared
+  `.fcode-worktrees` directory are the only writable roots. The `.fcode-worktrees` directory sits
   outside the repository workspace, so on Windows its explicit write ACE exists
   only while a managed command is running: the last sandbox launch that
-  requested the root revokes it. When the sandbox helper is unavailable
-  the same git-native hardening still applies. Every managed invocation starts
+  requested the root revokes it. A helper killed before it could revoke leaves
+  its entry behind; the next managed command requesting the same root strips
+  that leftover entry before re-granting (its usage-lock probe proves no other
+  command is using the root), and a root no command ever requests again keeps
+  the entry until the workspace profile is removed. When the sandbox helper is
+  unavailable the same git-native hardening still applies. Every managed invocation starts
   from a cleared environment and re-adds only safe platform variables, drops
   inherited `GIT_*` variables (so an inherited `GIT_DIR`/`GIT_INDEX_FILE` cannot
   redirect a managed call), ignores global and system git configuration
