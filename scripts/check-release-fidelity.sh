@@ -59,6 +59,30 @@ else
   fail=1
 fi
 
+# Prevent developer-only binaries from being auto-discovered and bundled into
+# desktop installers (for example, export-bindings.exe).
+desktop_cargo="apps/desktop/src-tauri/Cargo.toml"
+if ! grep -qE '^autobins[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$desktop_cargo"; then
+  echo "RELEASE_FIDELITY_FAIL: $desktop_cargo must set autobins = false" >&2
+  fail=1
+fi
+desktop_bins="$(awk '
+  /^\[\[bin\]\]/ { in_bin=1; next }
+  /^\[/ { in_bin=0 }
+  in_bin && /^name[[:space:]]*=/ {
+    gsub(/^[^"]*"|".*$/, "")
+    print
+  }
+' "$desktop_cargo")"
+if [ "$desktop_bins" != "fcode-desktop" ]; then
+  echo "RELEASE_FIDELITY_FAIL: $desktop_cargo must declare only fcode-desktop as [[bin]] (found: ${desktop_bins:-none})" >&2
+  fail=1
+fi
+if [ -d "apps/desktop/src-tauri/src/bin" ] && [ -n "$(find apps/desktop/src-tauri/src/bin -type f -name '*.rs' 2>/dev/null)" ]; then
+  echo "RELEASE_FIDELITY_FAIL: unexpected Rust binary target(s) under apps/desktop/src-tauri/src/bin" >&2
+  fail=1
+fi
+
 # Verify every provided binary reports a real short commit SHA.
 check_commit() {
   local binary="$1"
