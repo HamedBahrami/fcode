@@ -148,7 +148,7 @@ mod imp {
         CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
     };
     use windows_sys::Win32::Security::{
-        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetLengthSid,
         GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED,
         SE_DACL_PROTECTED, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR_CONTROL, SID_AND_ATTRIBUTES,
@@ -509,80 +509,39 @@ mod imp {
             }
             return Ok(());
         }
-        let control = DaclControl::read(security_descriptor);
-        let mut count = 0u32;
-        let mut entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
-        // SAFETY: old_dacl points into the security descriptor, which is
-        // freed only after this call; the returned buffer is freed below.
-        let read = unsafe { GetExplicitEntriesFromAclW(old_dacl, &mut count, &mut entries) };
-        // SAFETY: descriptor allocated by GetNamedSecurityInfoW; the DACL
-        // pointer into it is no longer used after the read above.
+        let control = match DaclControl::read(security_descriptor) {
+            Some(control) => control,
+            None => {
+                // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
+                unsafe {
+                    LocalFree(security_descriptor.cast::<std::ffi::c_void>());
+                }
+                return Err(io::Error::other(format!(
+                    "GetSecurityDescriptorControl {} failed",
+                    path.display()
+                )));
+            }
+        };
+        // SAFETY: the descriptor keeps `old_dacl` alive for the copy.
+        let rebuilt = unsafe { rebuild_acl(old_dacl, sid, None) };
+        // SAFETY: descriptor allocated by GetNamedSecurityInfoW; the rebuild
+        // above already copied every byte it needed out of its DACL.
         unsafe {
             LocalFree(security_descriptor.cast::<std::ffi::c_void>());
         }
-        if read != 0 || entries.is_null() {
-            return Err(io::Error::other(format!(
-                "GetExplicitEntriesFromAclW {} failed: {read}",
-                path.display()
-            )));
-        }
-        let control = control.ok_or_else(|| {
+        let (new_acl, removed) = rebuilt.map_err(|error| {
             io::Error::other(format!(
-                "GetSecurityDescriptorControl {} failed",
+                "rebuild DACL of {} failed: {error}",
                 path.display()
             ))
         })?;
-        let mut keep: Vec<EXPLICIT_ACCESS_W> = Vec::with_capacity(count as usize);
-        let mut removed = 0usize;
-        for index in 0..count {
-            // SAFETY: index is bounded by the entry count returned with the buffer.
-            let entry = unsafe { &*entries.add(index as usize) };
-            let is_grant_to_sid = entry.grfAccessMode == GRANT_ACCESS
-                && entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
-                && !entry.Trustee.ptstrName.is_null()
-                // SAFETY: both pointers reference valid SID values.
-                && unsafe { EqualSid(entry.Trustee.ptstrName.cast::<std::ffi::c_void>(), sid) } != 0;
-            if is_grant_to_sid {
-                removed += 1;
-            } else {
-                // The trustee pointers reference the buffer below; the copy is
-                // consumed by SetEntriesInAclW before that buffer is freed.
-                keep.push(*entry);
-            }
-        }
         if removed == 0 {
-            // SAFETY: entries allocated by GetExplicitEntriesFromAclW.
-            unsafe {
-                LocalFree(entries.cast::<std::ffi::c_void>());
-            }
             return Ok(());
         }
-        let mut new_dacl: *mut ACL = std::ptr::null_mut();
-        // SAFETY: keep entries are valid for the call; NULL base rebuilds the
-        // DACL from the kept entries alone; out pointer valid; buffer freed next.
-        let merge = unsafe {
-            SetEntriesInAclW(
-                keep.len() as u32,
-                if keep.is_empty() {
-                    std::ptr::null()
-                } else {
-                    keep.as_ptr()
-                },
-                std::ptr::null(),
-                &mut new_dacl,
-            )
-        };
-        // SAFETY: entries allocated by GetExplicitEntriesFromAclW.
-        unsafe {
-            LocalFree(entries.cast::<std::ffi::c_void>());
-        }
-        if merge != 0 {
-            return Err(io::Error::other(format!(
-                "SetEntriesInAclW {} failed: {merge}",
-                path.display()
-            )));
-        }
-        // SAFETY: valid path and new DACL; owner/group/SACL omitted.
+        // SAFETY: valid path; the buffer is a complete ACL kept alive by this
+        // frame; owner/group/SACL omitted; the observed protection bits are
+        // written back unchanged, so revocation never starts or stops
+        // inheritance on its own.
         let set_error = unsafe {
             SetNamedSecurityInfoW(
                 path_w.as_ptr(),
@@ -590,16 +549,10 @@ mod imp {
                 control.security_information(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                new_dacl,
+                new_acl.as_ptr().cast_mut().cast(),
                 std::ptr::null(),
             )
         };
-        // SAFETY: pointer allocated by SetEntriesInAclW.
-        unsafe {
-            if !new_dacl.is_null() {
-                LocalFree(new_dacl.cast::<std::ffi::c_void>());
-            }
-        }
         if set_error != 0 {
             return Err(io::Error::other(format!(
                 "SetNamedSecurityInfoW {} failed: {set_error}",
@@ -700,6 +653,131 @@ mod imp {
         (converted != 0).then_some(relative)
     }
 
+    /// `ACCESS_ALLOWED_ACE_TYPE` (the Win32 constant, not re-exported by
+    /// `windows_sys` at this version).
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    /// Whether `ace` is an allow ACE granting to `sid`: the only entries
+    /// revocation strips and a re-grant replaces.
+    ///
+    /// # Safety
+    ///
+    /// `ace` points at a complete ACE (at least its own recorded `AceSize`
+    /// bytes inside a live ACL); `sid` is a valid SID.
+    unsafe fn ace_grants_to(ace: *const std::ffi::c_void, sid: PSID) -> bool {
+        // SAFETY: the caller guarantees a complete ACE header.
+        let header = unsafe { &*(ace.cast::<ACE_HEADER>()) };
+        // An ACCESS_ALLOWED_ACE is header (4) + mask (4) + SID (at least 8
+        // bytes); a shorter ACE cannot embed the SID the check needs.
+        if usize::from(header.AceSize) < 16 {
+            return false;
+        }
+        // SAFETY: the size check bounds the embedded-SID read to this ACE.
+        let embedded = unsafe { (ace as *mut u8).add(8) };
+        // SAFETY: both pointers reference valid SID values.
+        unsafe {
+            header.AceType == ACCESS_ALLOWED_ACE_TYPE
+                && EqualSid(embedded.cast::<std::ffi::c_void>(), sid) != 0
+        }
+    }
+
+    /// Rebuild `old` as a fresh, self-contained ACL buffer that keeps every
+    /// ACE except grants to `drop_sid` and, when given, ends with exactly one
+    /// new `(permissions, inheritance, sid)` grant. Reports how many entries
+    /// it dropped.
+    ///
+    /// `SetEntriesInAclW`, the previous rebuild base, is destructive in two
+    /// ways this copy is not. It rewrites the DACL from
+    /// `GetExplicitEntriesFromAclW` entries, which drops the inherited flag
+    /// from every entry the inheritance engine placed there, and with zero
+    /// entries to merge it succeeds while returning a NULL pointer, which
+    /// `SetNamedSecurityInfoW` then writes as a NULL (allow-all) DACL. A
+    /// Windows CI runner showed the combined damage: a managed extra root
+    /// came back from one launch cycle allow-all, and the next managed lane
+    /// created under it inherited nothing and was born deny-all, so the
+    /// daemon could not even canonicalize its own lane. This rebuild copies
+    /// every ACE's raw bytes, flags included, and always yields an allocated
+    /// ACL: zero entries produce an empty (deny) ACL and never a NULL one,
+    /// because writing a NULL DACL would silently open the root to everyone.
+    ///
+    /// # Safety
+    ///
+    /// `old` is a valid ACL; `drop_sid` and the grant SID are valid for the
+    /// call (the returned buffer embeds the grant SID by copy).
+    unsafe fn rebuild_acl(
+        old: *const ACL,
+        drop_sid: PSID,
+        grant: Option<(u32, u32, PSID)>,
+    ) -> io::Result<(Vec<u8>, usize)> {
+        // SAFETY: the caller guarantees a valid ACL header.
+        let revision = unsafe { &*old }.AclRevision;
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        let mut dropped = 0usize;
+        let mut index = 0u32;
+        loop {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: `old` is valid; GetAce writes an in-bounds pointer or fails.
+            if unsafe { GetAce(old.cast_mut().cast(), index, &mut ace) } == 0 || ace.is_null() {
+                break;
+            }
+            // SAFETY: GetAce returned a pointer to a complete ACE.
+            let size = usize::from(unsafe { &*(ace.cast::<ACE_HEADER>()) }.AceSize);
+            if size < 4 {
+                return Err(io::Error::other("ACE with truncated size"));
+            }
+            // SAFETY: size is this ACE's own recorded length inside `old`.
+            let bytes = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size) }.to_vec();
+            // SAFETY: both pointers reference a complete ACE and a valid SID.
+            if unsafe { ace_grants_to(ace, drop_sid) } {
+                dropped += 1;
+            } else {
+                kept.push(bytes);
+            }
+            index += 1;
+        }
+        if let Some((permissions, inheritance, sid)) = grant {
+            // Exactly one grant ACE per SID: earlier grants for the SID were
+            // dropped above, mirroring `SetEntriesInAclW` replacement.
+            // SAFETY: sid is a valid SID.
+            let sid_len = unsafe { GetLengthSid(sid) };
+            if sid_len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // GetLengthSid reports the SID's own byte length, far below any
+            // usize limit; the u16 check below bounds the ACE size.
+            let sid_len = sid_len as usize;
+            let Ok(size16) = u16::try_from(8usize + sid_len) else {
+                return Err(io::Error::other("grant ACE too large"));
+            };
+            let mut ace = Vec::with_capacity(usize::from(size16));
+            ace.push(ACCESS_ALLOWED_ACE_TYPE);
+            ace.push(inheritance as u8);
+            ace.extend_from_slice(&size16.to_le_bytes());
+            ace.extend_from_slice(&permissions.to_le_bytes());
+            // SAFETY: the SID is valid for the length GetLengthSid reported.
+            let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+            ace.extend_from_slice(sid_bytes);
+            kept.push(ace);
+        }
+        let total = 8usize + kept.iter().map(|entry| entry.len()).sum::<usize>();
+        let Ok(total16) = u16::try_from(total) else {
+            return Err(io::Error::other("rebuilt ACL too large"));
+        };
+        let Ok(count16) = u16::try_from(kept.len()) else {
+            return Err(io::Error::other("rebuilt ACL has too many entries"));
+        };
+        let mut buffer = vec![0u8; total];
+        buffer[0] = revision;
+        buffer[2..4].copy_from_slice(&total16.to_le_bytes());
+        buffer[4..6].copy_from_slice(&count16.to_le_bytes());
+        let mut offset = 8usize;
+        for entry in &kept {
+            buffer[offset..offset + entry.len()].copy_from_slice(entry);
+            offset += entry.len();
+        }
+        Ok((buffer, dropped))
+    }
+
     fn grant_access(
         path: &Path,
         sid: PSID,
@@ -744,53 +822,40 @@ mod imp {
             // would replace full access with a restrictive single-SID ACL.
             Ok(())
         } else if let Some(control) = DaclControl::read(security_descriptor) {
-            // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
-            let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
-            entry.grfAccessPermissions = permissions;
-            entry.grfAccessMode = GRANT_ACCESS;
-            entry.grfInheritance = inheritance;
-            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-            entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-            entry.Trustee.ptstrName = sid.cast::<u16>();
-            let mut new_dacl: *mut ACL = std::ptr::null_mut();
-            // SAFETY: one valid entry, existing DACL may be null, out pointer valid.
-            let merge = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
-            let result = if merge == 0 {
-                // SAFETY: valid path and new DACL; owner/group/SACL omitted.
-                let set_error = unsafe {
-                    SetNamedSecurityInfoW(
-                        path_w.as_ptr(),
-                        SE_FILE_OBJECT,
-                        control.security_information(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        new_dacl,
-                        std::ptr::null(),
-                    )
-                };
-                if set_error == 0 || !required {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!(
-                        "SetNamedSecurityInfoW {} failed: {set_error}",
-                        path.display()
-                    )))
-                }
-            } else if required {
-                Err(io::Error::other(format!(
-                    "SetEntriesInAclW {} failed: {merge}",
+            // SAFETY: the descriptor keeps `old_dacl` alive for the copy;
+            // the grant replaces this SID's earlier entries with exactly one.
+            let rebuilt =
+                unsafe { rebuild_acl(old_dacl, sid, Some((permissions, inheritance, sid))) };
+            match rebuilt {
+                Err(error) if required => Err(io::Error::other(format!(
+                    "rebuild DACL of {} failed: {error}",
                     path.display()
-                )))
-            } else {
-                Ok(())
-            };
-            // SAFETY: pointer allocated by SetEntriesInAclW.
-            unsafe {
-                if !new_dacl.is_null() {
-                    LocalFree(new_dacl as HLOCAL);
+                ))),
+                Err(_) => Ok(()),
+                Ok((new_acl, _)) => {
+                    // SAFETY: valid path; the buffer is a complete ACL kept
+                    // alive by this frame; owner/group/SACL omitted.
+                    let set_error = unsafe {
+                        SetNamedSecurityInfoW(
+                            path_w.as_ptr(),
+                            SE_FILE_OBJECT,
+                            control.security_information(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            new_acl.as_ptr().cast_mut().cast(),
+                            std::ptr::null(),
+                        )
+                    };
+                    if set_error == 0 || !required {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other(format!(
+                            "SetNamedSecurityInfoW {} failed: {set_error}",
+                            path.display()
+                        )))
+                    }
                 }
             }
-            result
         } else if required {
             Err(io::Error::other(format!(
                 "GetSecurityDescriptorControl {} failed",
@@ -1073,34 +1138,25 @@ mod imp {
                 // replacing it with a restrictive single-SID ACL.
                 return Ok(());
             }
-            // SAFETY: EXPLICIT_ACCESS_W is a plain-old-data Win32 struct.
-            let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
-            entry.grfAccessPermissions = permissions;
-            entry.grfAccessMode = GRANT_ACCESS;
-            entry.grfInheritance = 0;
-            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-            entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-            entry.Trustee.ptstrName = sid.cast::<u16>();
-            let mut new_dacl: *mut ACL = std::ptr::null_mut();
-            // SAFETY: one valid entry and valid old DACL/out pointer.
-            let merge = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
-            if merge != 0 || new_dacl.is_null() {
-                return Err(io::Error::other(format!(
-                    "SetEntriesInAclW {} failed: {merge}",
+            // SAFETY: the descriptor keeps `old_dacl` alive for the copy;
+            // the grant appends exactly one entry with no inheritance.
+            let (new_acl, _) = unsafe { rebuild_acl(old_dacl, sid, Some((permissions, 0, sid))) }
+                .map_err(|error| {
+                io::Error::other(format!(
+                    "rebuild DACL of {} failed: {error}",
                     path.display()
-                )));
-            }
-            let Some(mut relative) = self_relative_dacl_descriptor(new_dacl, control) else {
-                // SAFETY: pointer allocated by SetEntriesInAclW.
-                unsafe {
-                    LocalFree(new_dacl as HLOCAL);
-                }
+                ))
+            })?;
+            let Some(mut relative) =
+                self_relative_dacl_descriptor(new_acl.as_ptr().cast_mut().cast::<ACL>(), control)
+            else {
                 return Err(io::Error::other(format!(
                     "security descriptor init failed for {}",
                     path.display()
                 )));
             };
-            // SAFETY: relative descriptor was built from the new DACL and control bits.
+            // SAFETY: relative descriptor was built from the new DACL and the
+            // observed control bits.
             let applied = unsafe {
                 SetFileSecurityW(
                     path_w.as_ptr(),
@@ -1108,10 +1164,6 @@ mod imp {
                     relative.as_mut_ptr().cast::<std::ffi::c_void>(),
                 )
             } != 0;
-            // SAFETY: pointer allocated by SetEntriesInAclW.
-            unsafe {
-                LocalFree(new_dacl as HLOCAL);
-            }
             if applied {
                 Ok(())
             } else {
@@ -1883,6 +1935,200 @@ mod imp {
             // SAFETY: descriptor allocated by GetNamedSecurityInfoW.
             unsafe { LocalFree(descriptor.cast::<std::ffi::c_void>()) };
             grants
+        }
+
+        /// The current process token's user SID, leaked to the test frame.
+        fn current_token_user_sid() -> PSID {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: current-process pseudo handle and a valid out token.
+            let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+            assert_ne!(opened, 0, "open process token");
+            let mut size = 0u32;
+            // SAFETY: sizing query with a zero-length buffer is the documented pattern.
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
+            }
+            let mut buffer = vec![0u8; size.max(1) as usize];
+            // SAFETY: buffer sized from the reported requirement.
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buffer.as_mut_ptr().cast(),
+                    size,
+                    &mut size,
+                )
+            };
+            // SAFETY: closes the token handle opened above.
+            unsafe { CloseHandle(token) };
+            assert_ne!(ok, 0, "read token user");
+            let leaked: &'static mut [u8] = buffer.leak();
+            // SAFETY: a successful TokenUser query wrote a TOKEN_USER whose
+            // Sid pointer references the same (leaked) buffer.
+            unsafe { &*(leaked.as_ptr().cast::<TOKEN_USER>()) }.User.Sid
+        }
+
+        /// Write a self-relative DACL of raw `(ace_flags, mask, sid)` allow
+        /// entries to `path`, optionally marked protected. This produces the
+        /// shapes the merge helpers refuse to create, such as an entry that
+        /// carries the inherited flag or a DACL whose only entry is a sandbox
+        /// grant, so the rebuild invariants can be tested directly.
+        fn set_raw_allow_dacl(path: &Path, entries: &[(u8, u32, PSID)], protected: bool) {
+            let mut aces: Vec<u8> = Vec::new();
+            for (flags, mask, sid) in entries {
+                // SAFETY: the sids come from the caller and are valid.
+                let sid_len = unsafe { GetLengthSid(*sid) } as usize;
+                assert_ne!(sid_len, 0, "sid length");
+                let ace_len = (8 + sid_len) as u16;
+                aces.push(0); // ACCESS_ALLOWED_ACE_TYPE
+                aces.push(*flags);
+                aces.extend_from_slice(&ace_len.to_le_bytes());
+                aces.extend_from_slice(&mask.to_le_bytes());
+                // SAFETY: the sid is valid for the GetLengthSid reported length.
+                aces.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts((*sid).cast::<u8>(), sid_len)
+                });
+            }
+            let total = 8 + aces.len();
+            let mut acl = vec![0u8; total];
+            acl[0] = 2; // ACL_REVISION_DS
+            acl[2..4].copy_from_slice(&(total as u16).to_le_bytes());
+            acl[4..6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+            acl[8..].copy_from_slice(&aces);
+            let mut absolute: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            // SAFETY: plain storage initialized as an absolute descriptor.
+            let init = unsafe {
+                InitializeSecurityDescriptor(
+                    std::ptr::from_mut(&mut absolute).cast::<std::ffi::c_void>(),
+                    1,
+                )
+            };
+            assert_ne!(init, 0, "init descriptor");
+            // SAFETY: descriptor initialized; the acl buffer outlives the set.
+            let dacl_set = unsafe {
+                SetSecurityDescriptorDacl(
+                    std::ptr::from_mut(&mut absolute).cast::<std::ffi::c_void>(),
+                    1,
+                    acl.as_mut_ptr().cast(),
+                    0,
+                )
+            };
+            assert_ne!(dacl_set, 0, "set descriptor DACL");
+            if protected {
+                // SAFETY: descriptor valid; sets the protection bit only.
+                let ok = unsafe {
+                    SetSecurityDescriptorControl(
+                        std::ptr::from_mut(&mut absolute).cast::<std::ffi::c_void>(),
+                        SE_DACL_PROTECTED,
+                        SE_DACL_PROTECTED,
+                    )
+                };
+                assert_ne!(ok, 0, "protect descriptor");
+            }
+            let path_w = wide(&clean_path(path));
+            let mut len = 0u32;
+            // SAFETY: sizing call with a null buffer is the documented pattern.
+            unsafe {
+                MakeSelfRelativeSD(
+                    std::ptr::from_mut(&mut absolute).cast::<std::ffi::c_void>(),
+                    std::ptr::null_mut(),
+                    &mut len,
+                );
+            }
+            assert_ne!(len, 0, "size self-relative descriptor");
+            let mut relative = vec![0u8; len as usize];
+            // SAFETY: buffer sized by the sizing call above.
+            let converted = unsafe {
+                MakeSelfRelativeSD(
+                    std::ptr::from_mut(&mut absolute).cast::<std::ffi::c_void>(),
+                    relative.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_ne!(converted, 0, "self-relative descriptor");
+            // SAFETY: valid path and self-relative descriptor built above.
+            let applied = unsafe {
+                SetFileSecurityW(
+                    path_w.as_ptr(),
+                    DACL_SECURITY_INFORMATION,
+                    relative.as_mut_ptr().cast::<std::ffi::c_void>(),
+                )
+            };
+            assert_ne!(applied, 0, "write raw DACL for {}", path.display());
+        }
+
+        #[test]
+        fn revoking_the_only_grant_never_opens_the_root_to_everyone() {
+            // A managed extra root whose DACL holds nothing but the sandbox
+            // grant: revoking must remove the grant without ever writing a
+            // NULL (allow-all) DACL. The old rebuild asked `SetEntriesInAclW`
+            // to build an ACL from zero entries, which succeeds while
+            // returning a NULL pointer, and the write turned that into a NULL
+            // DACL allowing every account and every container. On a Windows
+            // CI runner the next managed lane created under such a root
+            // inherited nothing and was born deny-all.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let sid = create_or_derive_profile("fcode-acl-revoke-test").expect("sid");
+            set_raw_allow_dacl(root, &[(0, FILE_ALL_ACCESS, sid.0)], false);
+            revoke_grants(root, sid.0).expect("revoke");
+            let report = dacl_report(&[root]).join("; ");
+            assert!(
+                !report.contains("NULL-DACL"),
+                "revocation must not widen access: {report}"
+            );
+            // Restore owner access so the temp directory can be cleaned up.
+            let user = current_token_user_sid();
+            set_raw_allow_dacl(root, &[(0, FILE_ALL_ACCESS, user)], false);
+        }
+
+        #[test]
+        fn a_grant_and_revoke_cycle_keeps_the_full_control_entry_on_the_root() {
+            // The managed lane damage on a Windows CI runner started as an
+            // extra root whose DACL entries lost their owner during one
+            // grant/revoke rebuild and ended as a deny-all lane. The rebuild
+            // must keep every pre-existing entry with its full access mask
+            // and must never widen or narrow the root around the cycle. (The
+            // OS strips the inherited-flag marker on any DACL write, so the
+            // marker itself is not an invariant; the entry and its mask are.)
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("root");
+            std::fs::create_dir(&root).expect("root dir");
+            let user = current_token_user_sid();
+            // 0x10 = INHERITED_ACE, 0x03 = CONTAINER|OBJECT inherit.
+            set_raw_allow_dacl(&root, &[(0x13, FILE_ALL_ACCESS, user)], true);
+            let sid = create_or_derive_profile("fcode-acl-inherit-test").expect("sid");
+            grant_access(
+                &root,
+                sid.0,
+                FILE_ALL_ACCESS,
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                true,
+            )
+            .expect("grant");
+            let user_text = sid_text(user);
+            let after_grant = dacl_report(&[root.as_path()]).join("; ");
+            assert!(
+                after_grant.contains(&format!("0x{FILE_ALL_ACCESS:08x}:fl=0x03:sid={user_text}")),
+                "grant must keep the pre-existing full-control entry: {after_grant}"
+            );
+            revoke_grants(&root, sid.0).expect("revoke");
+            let after_revoke = dacl_report(&[root.as_path()]).join("; ");
+            assert!(
+                after_revoke.contains(&format!("0x{FILE_ALL_ACCESS:08x}:fl=0x03:sid={user_text}")),
+                "revocation must keep the pre-existing full-control entry: {after_revoke}"
+            );
+            assert!(
+                !after_revoke.contains("NULL-DACL"),
+                "revocation must not widen access: {after_revoke}"
+            );
+            assert!(
+                !after_revoke.contains("EMPTY-DACL"),
+                "revocation must not deny the root to everyone: {after_revoke}"
+            );
+            std::fs::read_dir(&root).expect("listing the root must keep working through the cycle");
+            std::fs::write(root.join("after.txt"), b"y")
+                .expect("owner access survives the grant/revoke cycle");
         }
 
         #[test]
